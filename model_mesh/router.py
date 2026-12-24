@@ -15,6 +15,7 @@ docs/routing.md describes the rules for a reader without the code.
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import logging
 import socket
@@ -158,6 +159,18 @@ def _is_local_network_failure(exc: BaseException) -> bool:
             and getattr(reason, "errno", None) in _LOCAL_ROUTE_ERRNOS)
 
 
+def _read_by(resp, deadline: float) -> bytes:
+    """The whole body, or TimeoutError at the deadline. The timeout of a socket
+    starts again with every byte, so a provider that sends blank lines while it
+    waits would never reach it."""
+    parts = []
+    while part := resp.read1():
+        parts.append(part)
+        if time.monotonic() > deadline:
+            raise TimeoutError("the answer was not complete in time")
+    return b"".join(parts)
+
+
 @dataclass
 class Attempt:
     model_id: str
@@ -277,9 +290,10 @@ class Router:
         for a body that is not JSON or a computer without network."""
         data = json.dumps(body).encode()
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        deadline = time.monotonic() + timeout
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode()
+                raw = _read_by(resp, deadline)
                 try:
                     return resp.status, json.loads(raw)
                 except (json.JSONDecodeError, ValueError):
@@ -288,9 +302,11 @@ class Router:
         except urllib.error.HTTPError as e:
             payload: dict
             try:
-                payload = json.loads(e.read().decode())
+                payload = json.loads(_read_by(e, deadline))
             except Exception:
                 payload = {"error": str(e)}
+            if not isinstance(payload, dict):   # some providers send a list
+                payload = {"error": payload}
             if e.code == 429:
                 ra = e.headers.get("Retry-After") if e.headers else None
                 try:
@@ -299,7 +315,7 @@ class Router:
                 except (TypeError, ValueError):
                     pass  # a date or no number: ignored
             return e.code, payload
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
             # It says nothing about the model, so dial() records nothing. The request still
             # goes on to the next model.
             if _is_local_network_failure(e):
@@ -431,10 +447,14 @@ class Router:
         if prev != "healthy":
             logger.warning("breaker-transition model=%s %s->healthy", model_id, prev)
 
-    def _on_transient_fail(self, model_id: str) -> None:
+    def _on_transient_fail(self, model_id: str, hung: bool = False) -> None:
         """Count a failure, and let the model rest when it was one too many."""
         b = self.index.breaker_get(model_id)
         consec = b["consec_fails"] + 1
+        # One hang is enough to open the breaker. Each further try would cost
+        # another caller the whole time limit.
+        if hung:
+            consec = max(consec, self.cfg.breaker_threshold)
         # It failed the one try after its rest.
         if b["state"] == "recovering":
             cd = min(max(b["cooldown_s"], self.cfg.breaker_cooldown_s) * 2,
@@ -602,7 +622,10 @@ class Router:
         self.index.record(model_id, op_class, source, status, ms, payload_chars,
                               request_id=request_id)
         if status_code != 429:
-            self._on_transient_fail(model_id)
+            # Slow enough to count as overloaded, or its whole time limit when
+            # that is set shorter.
+            self._on_transient_fail(model_id, hung=ms >= min(
+                self.cfg.overload_p95_ms, 950.0 * self.request_timeout(op_class)))
         detail = str(payload.get("error", payload.get("detail", "")))[:200]
         logger.warning(
             "transient model=%s op_class=%s status=%s ms=%.0f detail=%s",
