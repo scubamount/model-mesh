@@ -1,4 +1,4 @@
-"""A discovery pass: read the provider's list again and test the best models.
+"""A discovery pass: read the provider's list again and test the largest models.
 
 Which models exist is found out and not written down. A list in the settings
 would be out of date with the next model.
@@ -9,13 +9,14 @@ from __future__ import annotations
 import fnmatch
 import json
 import time
+import urllib.error
 import urllib.request
 from typing import Optional
 
 from .index import SCORE_WINDOW_S, Index
 from .opclass import DEFAULT_OP_CLASS, probe_messages
-from .quality import tier as quality_tier
-from .router import Router
+from .quality import largest_first
+from .router import Router, hide_key, open_url
 
 # As long as the waiting times of index.py after a 404 or a refusal.
 DORMANT_AFTER_S = 7 * 86400.0
@@ -38,21 +39,25 @@ def fetch_catalog(base: str, api_key: str, timeout: float = 30.0) -> set[str]:
     req = urllib.request.Request(
         url, headers={"Authorization": f"Bearer {api_key}"}, method="GET"
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode())
+    try:
+        with open_url(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        e.msg = hide_key(api_key, e.msg)
+        raise
     return {m["id"] for m in data.get("data", [])}
 
 
 def eligible_for_alias(model_id: str, alias_cfg: dict) -> bool:
     """Do the patterns of the alias allow this model? Without an `include`, every model
-    that no `exclude` matches is allowed. Whether it can do the work is tested."""
+    that no `exclude` matches is allowed. Whether it can do the work is tested. Capital
+    letters make no difference: each provider writes the names in its own way."""
     include = alias_cfg.get("include") or []
     exclude = alias_cfg.get("exclude") or []
+    name = model_id.lower()
 
     def _match(pats: list[str]) -> bool:
-        return any(
-            p in model_id or fnmatch.fnmatch(model_id, p) for p in pats
-        )
+        return any(p.lower() in name or fnmatch.fnmatchcase(name, p.lower()) for p in pats)
 
     if include and not _match(include):
         return False
@@ -107,9 +112,7 @@ def discover(
             oc = cfg.get("op_class", DEFAULT_OP_CLASS)
             pool = candidates_for(index, provider, cfg)
             if probe_top_n is not None:
-                pool = sorted(
-                    pool, key=lambda m: (-quality_tier(m, tier_overrides), m)
-                )[:probe_top_n]
+                pool = largest_first(pool, tier_overrides)[:probe_top_n]
             for mid in pool:
                 if index.last_sample_ts(mid, oc) > stale_cutoff:
                     continue  # still good

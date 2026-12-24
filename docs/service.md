@@ -3,10 +3,11 @@
 ## macOS
 
 ```sh
-sh scripts/install-launchd.sh
+mkdir -p ~/.model-mesh
 echo 'NVIDIA_API_KEY=your-key' >> ~/.model-mesh/.env
 chmod 600 ~/.model-mesh/.env
-curl http://127.0.0.1:8002/health
+sh scripts/install-launchd.sh
+curl -s --retry 5 --retry-connrefused http://127.0.0.1:8002/health
 ```
 
 The script makes two launchd agents for your user. One starts the server when you log in and again if it stops. The other runs a discovery pass at login and every six hours. A service does not see the variables of your shell, so the key has to be in the file. Keep the cloned folder: the service runs from it.
@@ -48,7 +49,7 @@ sqlite3 ~/.model-mesh/mesh.db ".backup 'mesh-copy.db'"
 
 ## When something is wrong
 
-**Every request ends with 401 or 403 in `models_tried`.** The server has no key or a wrong one. Put it into `~/.model-mesh/.env`. The models rest for five minutes after such an answer.
+**Every request ends with 401 or 403 in `models_tried`.** The server has no key or a wrong one. Put the right one into `~/.model-mesh/.env`. The next request uses it.
 
 **`/health` says `degraded`.** Either no model is allowed at the moment but one answered in the last 30 minutes, or the alias had no request in that time. The text says which one.
 

@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import string
 import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -64,6 +65,7 @@ ROUTER = Router(
     _api_key,
     RouterConfig(**CFG.get("router", {})),
 )
+INDEX.end_auth_rests()          # a start can bring another key
 _DISCOVERY_LOCK = threading.Lock()
 _SCORE_LOCK = threading.Lock()
 # From the router and not from the settings, so /mesh/status shows what it uses.
@@ -120,18 +122,38 @@ async def _lifespan(_app: FastAPI):
             task.cancel()
 
 
+_THIS_COMPUTER = ("127.0.0.1", "localhost", "::1")
+
+
+def _names_a_site(host: str) -> bool:
+    """Is it the name of a web site? Not when it is an address, has no dot, or has an
+    ending that no site can have. A container calls this computer by such a name."""
+    try:
+        name = urlsplit(f"//{host}").hostname or ""
+    except ValueError:
+        return True
+    end = name.rpartition(".")[2]
+    return "." in name and not end.isdigit() and end not in ("localhost", "internal")
+
+
 def _no_web_pages(request: Request) -> None:
     """A web page that is open in a browser can send requests to this port too,
     and would use up the key's quota. A browser names the page in Origin, or
-    says "null" when the page hides."""
+    says "null" when the page hides. A page can also give its own name the address
+    of this computer. Then there is no Origin, but Host has that name."""
     origin = request.headers.get("origin", "")
     page = urlsplit(origin)
     if origin == "null" or (page.scheme in ("http", "https")
-            and page.hostname not in ("127.0.0.1", "localhost", "::1")):
+            and page.hostname not in _THIS_COMPUTER):
         raise HTTPException(403, "requests from web pages are refused")
+    # A server that others may reach can have any name.
+    if (CFG.get("listen", {}).get("host", "127.0.0.1") in _THIS_COMPUTER
+            and _names_a_site(request.headers.get("host", ""))):
+        raise HTTPException(403, "the Host header names a web site and not this computer")
 
 
-app = FastAPI(title="model-mesh", lifespan=_lifespan,
+# Without the pages that FastAPI adds: they would not have this check.
+app = FastAPI(title="model-mesh", lifespan=_lifespan, openapi_url=None,
               dependencies=[Depends(_no_web_pages)])
 
 
@@ -195,6 +217,10 @@ async def chat_completions(request: Request):
     # of an answer are out, it is too late to change to the next model.
     stream = bool(body.pop("stream", False))
     body.pop("stream_options", None)
+    try:
+        _api_key()
+    except ValueError as e:
+        return _error(503, str(e))
 
     # The router waits for the network. In a thread, so that the other addresses
     # still answer.
@@ -224,7 +250,7 @@ async def chat_completions(request: Request):
     _record_exclusions(model, op_class, len(pool), result)
     if result.ok:
         return _reply(result.response, stream, {
-            "x-mesh-routed-model": result.model_id or "",
+            "x-mesh-routed-model": quote(result.model_id, safe=string.punctuation),
             "x-mesh-attempts": str(len(result.attempts)),
         })
     tries = [vars(a) for a in result.attempts]
@@ -253,7 +279,8 @@ async def health():
 
     healthy    the provider's list can be read, and a model is in the order
     degraded   no model is, but one answered in the last half hour, or nobody asked
-    unhealthy  the list can not be read, or there were only failures"""
+    unhealthy  the list can not be read, the key was refused, or there were only
+               failures"""
     problems: dict[str, str] = {}
     degraded: dict[str, str] = {}
     try:
@@ -265,6 +292,9 @@ async def health():
         )
     except Exception as e:  # noqa: BLE001
         problems["catalog"] = f"unreachable: {type(e).__name__}"
+    else:
+        if ROUTER.key_refused():
+            problems["key"] = "the provider refused it in the last request"
 
     now = time.time()
     for alias, cfg in CFG["aliases"].items():
@@ -336,8 +366,7 @@ async def mesh_status():
             "ranking": ranked[:10],
             # All of them, so that "far down" and "left out" can be told apart.
             "ranking_all": ranked,
-            # Always None. Kept for readers of older versions.
-            "max_candidates": None,
+            "max_candidates": None,         # there is no limit
             "scores": scores,
             "rank_inputs": rank_inputs,
             "excluded": excluded,

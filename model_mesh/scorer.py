@@ -1,4 +1,4 @@
-"""A scoring round: ask the first models of each alias a test question.
+"""A scoring round: ask the largest models of each alias a test question.
 
 Evidence is good for a day. An alias without requests of its own would lose it, and
 a round renews it. The results are recorded like those of any other request.
@@ -7,19 +7,22 @@ a round renews it. The results are recorded like those of any other request.
 import logging
 
 from .opclass import DEFAULT_OP_CLASS, probe_messages
+from .quality import largest_first
 
 log = logging.getLogger("model_mesh.scorer")
 
 
 def run_score_pass(cfg: dict, router, candidates_for, top_n: int = 6) -> dict:
-    """Test top_n models of every alias once: {alias: {model: verdict}}. A failure
-    never ends the round, or the aliases after it would stay without evidence."""
+    """Test the top_n largest models of every alias once: {alias: {model: verdict}}. A
+    failure never ends the round, or the aliases after it would stay without evidence."""
     provider = (cfg.get("provider") or {}).get("name", "nim")
+    overrides = (cfg.get("router") or {}).get("tier_overrides")
     out: dict = {}
     for alias, acfg in (cfg.get("aliases") or {}).items():
         op_class = acfg.get("op_class", DEFAULT_OP_CLASS)
         try:
-            candidates = candidates_for(None, provider, acfg, alias)[:top_n]
+            candidates = largest_first(
+                candidates_for(None, provider, acfg, alias), overrides)[:top_n]
         except Exception as e:
             log.warning("score-pass: candidates failed alias=%s: %s", alias, e)
             continue

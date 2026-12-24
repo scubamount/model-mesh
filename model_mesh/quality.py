@@ -61,6 +61,11 @@ def tier(model_id: str, overrides: Optional[dict] = None) -> int:
     return DEFAULT_TIER
 
 
+def largest_first(models: list[str], overrides: Optional[dict] = None) -> list[str]:
+    """By size and name. The state does not count, since a test question asks for it."""
+    return sorted(models, key=lambda m: (-tier(m, overrides), m))
+
+
 def availability_bucket(score, overload_p95_ms: float) -> int:
     """How the model does at the moment. A slow answer counts as overload and not as
     bad quality: on a shared server it means that others are waiting too."""

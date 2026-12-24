@@ -139,13 +139,13 @@ def _transport_raising(exc):
     urlopen stub — the classification under test is the one that ships.
     """
     def transport(url, body, headers, budget):
-        import urllib.request as _u
-        real_urlopen = _u.urlopen
-        _u.urlopen = lambda *a, **k: (_ for _ in ()).throw(exc)
+        import model_mesh.router as _r
+        real_open_url = _r.open_url
+        _r.open_url = lambda *a, **k: (_ for _ in ()).throw(exc)
         try:
             return Router._http_post(_stub_self, url, body, headers, budget)
         finally:
-            _u.urlopen = real_urlopen
+            _r.open_url = real_open_url
     return transport
 
 

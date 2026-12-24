@@ -58,7 +58,7 @@ mkdir -p "$MESH_HOME" "$PLIST_DIR"
 if [ ! -x "$PY" ]; then
   BOOTSTRAP_PY="${MESH_PYTHON:-}"
   if [ -z "$BOOTSTRAP_PY" ]; then
-    for c in python3.13 python3.12 python3; do
+    for c in python3.15 python3.14 python3.13 python3.12 python3; do
       if command -v "$c" >/dev/null 2>&1; then BOOTSTRAP_PY="$(command -v "$c")"; break; fi
     done
   fi
@@ -84,6 +84,11 @@ EFFECTIVE="$(MESH_HOME="$MESH_HOME" "$PY" -c 'from model_mesh.config import load
 c = load_config()["listen"]
 print("%s:%s" % (c["host"], c["port"]))')"
 
+# In XML, & and < in the name of a folder need another form.
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g'; }
+XML_REPO="$(xml "$REPO_DIR")"
+XML_HOME="$(xml "$MESH_HOME")"
+
 # The server
 cat > "$PLIST_DIR/$LABEL_DAEMON.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -91,16 +96,16 @@ cat > "$PLIST_DIR/$LABEL_DAEMON.plist" <<EOF
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL_DAEMON</string>
   <key>ProgramArguments</key><array>
-    <string>$REPO_DIR/.venv/bin/model-mesh</string>
+    <string>$XML_REPO/.venv/bin/model-mesh</string>
   </array>
   <key>EnvironmentVariables</key><dict>
-    <key>MESH_HOME</key><string>$MESH_HOME</string>
+    <key>MESH_HOME</key><string>$XML_HOME</string>
   </dict>
-  <key>WorkingDirectory</key><string>$REPO_DIR</string>
+  <key>WorkingDirectory</key><string>$XML_REPO</string>
   <key>KeepAlive</key><true/>
   <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>$MESH_HOME/mesh.log</string>
-  <key>StandardErrorPath</key><string>$MESH_HOME/mesh.log</string>
+  <key>StandardOutPath</key><string>$XML_HOME/mesh.log</string>
+  <key>StandardErrorPath</key><string>$XML_HOME/mesh.log</string>
 </dict></plist>
 EOF
 
@@ -123,8 +128,8 @@ cat > "$PLIST_DIR/$LABEL_DISCOVER.plist" <<EOF
   </array>
   <key>StartInterval</key><integer>$MESH_DISCOVER_INTERVAL_S</integer>
   <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>$MESH_HOME/discover.log</string>
-  <key>StandardErrorPath</key><string>$MESH_HOME/discover.log</string>
+  <key>StandardOutPath</key><string>$XML_HOME/discover.log</string>
+  <key>StandardErrorPath</key><string>$XML_HOME/discover.log</string>
 </dict></plist>
 EOF
 

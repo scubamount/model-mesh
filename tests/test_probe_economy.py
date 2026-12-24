@@ -29,6 +29,7 @@ import pytest
 
 from model_mesh.discovery import DORMANT_AFTER_S, discover
 from model_mesh.index import SCORE_WINDOW_S, Index, OK
+from model_mesh.router import Router
 
 
 class FakeRouter:
@@ -153,6 +154,17 @@ def test_one_success_inside_the_window_rebutts_dormancy(index):
     router = FakeRouter(index)
     _run(index, router, probe_top_n=None)
     assert mid in {m for m, _ in router.probed}, router.probed
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_pass_with_a_wrong_key_does_not_count_as_a_try(index, code):
+    """The service can start before the key is there."""
+    good = (200, {"choices": [{"message": {"content": '{"facts": ["x"]}'}}]})
+    answers = [(code, {"error": "unauthorized"})]
+    router = Router(index, "http://up", "k", transport=lambda *a: answers[-1])
+    _run(index, router)
+    answers.append(good)
+    assert set(_run(index, router)["probed"]) == set(CATALOG)
 
 
 def test_a_never_sampled_model_is_unknown_not_dormant(index):

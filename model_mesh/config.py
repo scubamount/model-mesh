@@ -17,21 +17,23 @@ except ImportError:  # pragma: no cover
 STATE_DIR = Path(os.environ.get("MESH_HOME", "~/.model-mesh")).expanduser()
 CONFIG_PATH = STATE_DIR / "config.yaml"
 
-# Parts of names of models that do not chat. Everything else is tried, because a
-# list of good names would be out of date with the next model.
+# Parts of names of models that do not chat, in small letters. Everything else is tried,
+# because a list of good names would be out of date with the next model.
 _NON_TEXT = [
     # pictures
     "vl-", "-vl", "-vision", "vila", "fuyu", "kosmos", "neva", "deplot",
     "nvclip", "clip", "florence", "paddle", "ocr", "-parse", "depth",
     "dust3r", "segment", "optical", "molmo", "cosmos",
     # speech
-    "asr", "tts", "speech", "riva", "parakeet", "canary", "audio", "-stt",
+    "asr", "tts", "speech", "riva", "parakeet", "canary", "audio", "-stt", "whisper",
+    "transcribe", "realtime",
     # makes pictures or video
-    "diffusion", "stable-", "sana", "flux", "-video", "consistory", "edify",
+    "diffusion", "stable-", "sana", "flux", "-video", "consistory", "edify", "image",
+    "dall-e", "sora-",
     # numbers instead of text
-    "embed", "rerank", "retriever", "genrm", "reward", "-bge", "bge-",
+    "embed", "rerank", "-rank", "retriever", "genrm", "reward", "-bge", "bge-",
     # checks the text of others
-    "safety", "guard", "shield", "topic-control", "jailbreak",
+    "safety", "guard", "shield", "topic-control", "jailbreak", "moderation",
     # one narrow field. `palmyra-med`, since `-med` is also in `mistral-medium`
     "bio", "protein", "esm", "dna", "chem", "molmim", "diffdock", "alphafold",
     "palmyra-med", "palmyra-fin", "weather", "earth",
@@ -157,15 +159,20 @@ KEY_FALLBACK_FILE = Path(
 
 
 def resolve_api_key(env_var: str, fallback: Path = KEY_FALLBACK_FILE) -> str:
-    """The key from the environment, or from a line `VAR=value` in the key file."""
-    val = os.environ.get(env_var, "")
-    if val:
-        return val
-    try:
-        for line in fallback.read_text().splitlines():
-            line = line.strip()
-            if line.startswith(f"{env_var}="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return ""
+    """The key from the environment, or from a line `VAR=value` in the key file.
+
+    ValueError when it can not be sent. The HTTP client would find that too, but its
+    message holds the key, and messages go into the log and into answers."""
+    key = os.environ.get(env_var, "").strip()
+    if not key:
+        try:
+            for line in fallback.read_text(errors="replace").splitlines():
+                line = line.strip()
+                if line.startswith(f"{env_var}="):
+                    key = line.split("=", 1)[1].strip().strip('"').strip("'").strip()
+                    break
+        except OSError:
+            pass
+    if not (key.isascii() and key.isprintable()):
+        raise ValueError(f"the key in {env_var} has a line break or a character that no key has")
+    return key

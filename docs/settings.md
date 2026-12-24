@@ -33,7 +33,9 @@ An alias is a model name that stands for many models.
 | `auto/reflect` | Hindsight, when it answers from memory | text |
 | `auto/evolve` | long instructions, for example from [DSPy](https://github.com/stanfordnlp/dspy) | text |
 
-To name the models yourself, add an alias. A pattern is a full name, a part of a name, or a name with `*`. This alias takes one model and all models of one vendor, without the embedding ones:
+A memory holds personal data, and NVIDIA's trial terms forbid that. Use another provider for Hindsight.
+
+To name the models yourself, add an alias. A pattern is a full name, a part of a name, or a name with `*`. Capital letters make no difference. This alias takes one model and all models of one vendor, without the embedding ones:
 
 ```yaml
 aliases:
@@ -67,7 +69,7 @@ Two rules for these numbers: twice `request_timeout_s` must be less than `total_
 | `router.request_timeout_s_by_op_class` | `{consolidation: 135, reflect: 135, retain: 135}` | the same, for one kind of work |
 | `router.total_budget_s` | `280` | seconds for one request |
 | `router.max_attempts` | `8` | models asked in the first round |
-| `router.reprobe_top_n` | `4` | models that may pass the quick look |
+| `router.reprobe_top_n` | `4` | models tested in the quick look |
 | `router.probe_timeout_s` | `45` | seconds for one test question |
 | `router.probe_timeout_s_by_op_class` | `{consolidation: 100, reflect: 100, retain: 100}` | the same, for one kind of work |
 | `router.sweep_on_total_miss` | `true` | ask the rest in a third round |
@@ -97,7 +99,7 @@ Two rules for these numbers: twice `request_timeout_s` must be less than `total_
 |---|---|---|
 | `discovery.probe_top_n` | `6` | models tested for each alias in a discovery pass. `null` tests all |
 | `discovery.max_probes_per_pass` | `25` | models tested in one pass |
-| `scoring.enabled` | `false` | test the best models on a timer, without waiting for requests |
+| `scoring.enabled` | `false` | test the largest models on a timer, without waiting for requests |
 | `scoring.interval_s` | `1800` | seconds between two of these rounds |
 | `scoring.probe_top_n` | `6` | models tested for each alias in one round |
 

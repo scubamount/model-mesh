@@ -85,6 +85,33 @@ def test_non_text_models_are_excluded(model):
     )
 
 
+@pytest.mark.parametrize("model", [
+    "whisper-large-v3", "gpt-4o-transcribe", "gpt-realtime", "gpt-image-1", "dall-e-3",
+    "sora-2", "omni-moderation-latest", "Salesforce/Llama-Rank-V1", "BAAI/BGE-M3",
+    "Qwen/Qwen3-Embedding-8B", "meta-llama/Llama-Guard-4-12B", "openai/gpt-oss-safeguard-20b",
+    "black-forest-labs/FLUX.1-schnell", "mixedbread-ai/Mxbai-Rerank-Large-V2",
+])
+def test_non_text_models_of_other_providers_are_excluded(model):
+    """A guard model answers every question, so the chat would end with it."""
+    assert not eligible_for_alias(model, DEFAULTS["aliases"]["auto/chat"])
+
+
+@pytest.mark.parametrize("model", [
+    "meta-llama/Llama-3.3-70B-Instruct", "Qwen/Qwen3-Coder-480B-A35B-Instruct", "gpt-5.2",
+    "NVIDIA/Nemotron-3-Nano-30B-A3B", "openrouter/quasar-alpha", "gemini-2.5-flash",
+    "anthropic/claude-sonnet-4.5", "mistral-medium-latest", "deepseek-ai/DeepSeek-V3.2",
+])
+def test_text_models_of_other_providers_are_admitted(model):
+    assert eligible_for_alias(model, DEFAULTS["aliases"]["auto/chat"])
+
+
+def test_capital_letters_make_no_difference_in_a_pattern():
+    model = "Vendor/Large-120B"
+    for pattern in ("vendor/large-120b", "LARGE", "vendor/*b"):
+        assert eligible_for_alias(model, {"include": [pattern]})
+        assert not eligible_for_alias(model, {"exclude": [pattern]})
+
+
 def test_no_alias_ships_an_include_whitelist():
     """An include list re-narrows the pool to names known at authoring time.
     This is the property that rotted; assert it cannot return by default."""

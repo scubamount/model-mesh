@@ -5,7 +5,7 @@ records what happened. Each kind of failure has its own consequence:
 
   429             the key is used too fast: wait, for all models
   5xx, no answer  three in a row, or one hang, and the model rests
-  401, 403        the key is wrong: the model rests for five minutes
+  401, 403        the key is refused: the model rests for five minutes
   404, 410        the model is gone
   400, 413, 422   the model refuses this kind of request
 
@@ -18,6 +18,7 @@ import errno
 import http.client
 import json
 import logging
+import math
 import socket
 import threading
 import time
@@ -25,6 +26,7 @@ import uuid
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Callable, Optional
 
 from .index import FIDELITY_FAIL_STATUS, Index, OK
@@ -60,7 +62,7 @@ class RouterConfig:
     quota_cooldown_floor_s: float = 10.0
     # More than fit into the time if they all hang. The time ends a request, not the count.
     max_attempts: int = 8               # models asked in the first round
-    reprobe_top_n: int = 4              # models that may pass the second round
+    reprobe_top_n: int = 4              # models tested in the second round
     # One hang costs this much. Three fit into total_budget_s.
     request_timeout_s: float = 90.0
     probe_timeout_s: float = 45.0
@@ -159,6 +161,36 @@ def _is_local_network_failure(exc: BaseException) -> bool:
             and getattr(reason, "errno", None) in _LOCAL_ROUTE_ERRNOS)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The key would go along to an address that is not in the settings. Without these
+    methods a redirect is an error like any other."""
+
+    def http_error_302(self, *args):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+open_url = urllib.request.build_opener(_NoRedirect).open
+
+
+def _seconds(retry_after: Optional[str]) -> Optional[float]:
+    """`Retry-After` is a number of seconds or a date. None when it is neither."""
+    try:
+        seconds = float(retry_after)
+    except (TypeError, ValueError):
+        try:
+            seconds = parsedate_to_datetime(retry_after).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def hide_key(key: str, text: str) -> str:
+    """Some providers repeat the key in their texts."""
+    return text.replace(key, "<key>") if key else text
+
+
 def _read_by(resp, deadline: float) -> bytes:
     """The whole body, or TimeoutError at the deadline. The timeout of a socket
     starts again with every byte, so a provider that sends blank lines while it
@@ -169,6 +201,18 @@ def _read_by(resp, deadline: float) -> bytes:
         if time.monotonic() > deadline:
             raise TimeoutError("the answer was not complete in time")
     return b"".join(parts)
+
+
+def _parse(raw: bytes) -> dict:
+    """The body as an object. ValueError when it is no JSON, or when it could not be logged
+    and sent on: NaN, half a character, thousands of levels."""
+    try:
+        body = json.loads(raw)
+        repr(body)
+        json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+    return body if isinstance(body, dict) else {"error": body}
 
 
 @dataclass
@@ -210,6 +254,8 @@ class Router:
         self._transport = transport or self._http_post
         # The key is shared, so a 429 for one model stops them all.
         self._provider_pause_until = 0.0
+        self._refused_key: Optional[str] = None
+        self._failed_for_key = False
         self._quota: dict[str, dict] = {}
         self._quota_lock = threading.Lock()
         self._init_cooldown_state()
@@ -283,37 +329,41 @@ class Router:
     def api_key(self) -> str:
         return self._api_key() or ""
 
+    def _key_is_new(self) -> bool:
+        """Is there another key than the one that was refused?"""
+        try:
+            return self._refused_key not in (None, self.api_key)
+        except ValueError:             # it can not even be sent
+            return False
+
+    def key_refused(self) -> bool:
+        """Did the last request fail because of the key that is still there?"""
+        return self._failed_for_key and not self._key_is_new()
+
     def _http_post(
         self, url: str, body: dict, headers: dict, timeout: float
     ) -> tuple[int, dict]:
-        """Send the request. Returns the status and the body. 598 stands for "no answer", 599
-        for a body that is not JSON or a computer without network."""
+        """Send the request. Returns the status and the body, which is always an object. 598
+        stands for "no answer", 599 for a body that is not JSON or a computer without
+        network."""
         data = json.dumps(body).encode()
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         deadline = time.monotonic() + timeout
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_url(req, timeout=timeout) as resp:
                 raw = _read_by(resp, deadline)
                 try:
-                    return resp.status, json.loads(raw)
-                except (json.JSONDecodeError, ValueError):
+                    return resp.status, _parse(raw)
+                except ValueError:
                     # Often a page that says "we will be back soon".
                     return 599, {"error": "malformed upstream body"}
         except urllib.error.HTTPError as e:
-            payload: dict
             try:
-                payload = json.loads(_read_by(e, deadline))
+                payload = _parse(_read_by(e, deadline))
             except Exception:
                 payload = {"error": str(e)}
-            if not isinstance(payload, dict):   # some providers send a list
-                payload = {"error": payload}
             if e.code == 429:
-                ra = e.headers.get("Retry-After") if e.headers else None
-                try:
-                    if ra is not None:
-                        payload["_retry_after_s"] = max(0.0, float(ra))
-                except (TypeError, ValueError):
-                    pass  # a date or no number: ignored
+                payload["_retry_after_s"] = _seconds(e.headers.get("Retry-After"))
             return e.code, payload
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
             # It says nothing about the model, so dial() records nothing. The request still
@@ -402,8 +452,8 @@ class Router:
             return "quota_cooldown"
         # When the rest is over, the rules below still hold. Otherwise a model with the
         # worst record would come back before the others.
-        if b["state"] in ("auth", "down"):
-            if time.time() < b["cooldown_until"]:
+        if b["state"] in ("auth", "down") and time.time() < b["cooldown_until"]:
+            if b["state"] == "down" or not self._key_is_new():
                 return "breaker_cooldown"
         if op_class is not None:
             if self.index.unrebutted_reject(model_id, op_class) is not None:
@@ -446,6 +496,18 @@ class Router:
         )
         if prev != "healthy":
             logger.warning("breaker-transition model=%s %s->healthy", model_id, prev)
+
+    def _on_refused_key(self, model_id: str, key: str) -> None:
+        """The model rests, but there is no record: this says nothing about what it can
+        do. The rests for another key are over."""
+        if key != self._refused_key:
+            self.index.end_auth_rests()
+            self._refused_key = key
+        self.index.breaker_set(
+            model_id, state="auth", consec_fails=0,
+            cooldown_s=self.cfg.auth_cooldown_s,
+            cooldown_until=time.time() + self.cfg.auth_cooldown_s,
+        )
 
     def _on_transient_fail(self, model_id: str, hung: bool = False) -> None:
         """Count a failure, and let the model rest when it was one too many."""
@@ -504,8 +566,8 @@ class Router:
                 model_id, "skipped-budget", None,
                 f"non-positive dial grant {budget:.1f}s",
             )
-        pause_left = self._provider_pause_until - time.time()
-        if pause_left > 0:
+        # Again after each wait: another request can get a 429 in the meantime.
+        while (pause_left := self._provider_pause_until - time.time()) > 0:
             # No request that will only get another 429, and no record.
             if pause_left >= budget - 1.0:
                 return None, Attempt(
@@ -522,9 +584,10 @@ class Router:
                 f"model 429 quota cooldown: {quota_left:.1f}s left",
             )
         url = self.upstream_base + "/chat/completions"
+        key = self.api_key
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {key}",
         }
         upstream_body = dict(body)
         upstream_body["model"] = model_id
@@ -558,19 +621,14 @@ class Router:
                 self.index.record(model_id, op_class, source,
                                   FIDELITY_FAIL_STATUS, ms, payload_chars,
                                   request_id=request_id)
-                try:
-                    _msgs = body.get("messages") or []
-                    _last = _msgs[-1].get("content", "") if _msgs else ""
-                    _sys = _msgs[0].get("content", "") if _msgs else ""
-                    _got = parse_content(payload)
-                except Exception:      # the log must not end a request
-                    _last = _sys = _got = "<unavailable>"
+                # A message can also be a list of parts, or have no content.
+                texts = [str(m.get("content")) for m in body.get("messages") or [{}]]
                 logger.warning(
                     "fidelity-fail model=%s op_class=%s source=%s "
                     "payload_chars=%d why=%s system=%.200r user_tail=%.300r "
                     "response=%.300r",
                     model_id, op_class, source, payload_chars, why,
-                    _sys, _last[-300:], _got,
+                    texts[0], texts[-1][-300:], hide_key(key, parse_content(payload) or ""),
                 )
                 self._fidelity_fail(model_id, op_class)
                 return payload, Attempt(model_id, FIDELITY_FAIL_STATUS, ms, why)
@@ -582,19 +640,14 @@ class Router:
             return payload, Attempt(model_id, OK, ms)
 
         status = f"http-{status_code}"
+        detail = hide_key(key, str(payload.get("error", payload.get("detail", ""))))[:200]
         if status_code in GONE_CODES:
             self.index.mark_gone(model_id, status)
             self.index.record(model_id, op_class, source, status, ms, payload_chars,
                               request_id=request_id)
             return None, Attempt(model_id, status, ms, "the provider does not serve this model")
         if status_code in AUTH_CODES:
-            self.index.breaker_set(
-                model_id, state="auth", consec_fails=0,
-                cooldown_s=self.cfg.auth_cooldown_s,
-                cooldown_until=time.time() + self.cfg.auth_cooldown_s,
-            )
-            self.index.record(model_id, op_class, source, status, ms, payload_chars,
-                              request_id=request_id)
+            self._on_refused_key(model_id, key)
             return None, Attempt(model_id, status, ms, "auth: check API key")
         if status_code in REJECT_CODES:
             # A refused chat leaves no record. A refused test question does, since every
@@ -602,7 +655,6 @@ class Router:
             if source == "probe" or op_class in FIXED_FORM_OPS:
                 self.index.record(model_id, op_class, source, status, ms,
                                   payload_chars, request_id=request_id)
-            detail = str(payload.get("error", payload.get("detail", "")))[:200]
             logger.warning(
                 "reject model=%s op_class=%s status=%s payload_chars=%d detail=%s",
                 model_id, op_class, status, payload_chars, detail or "(empty)",
@@ -611,7 +663,6 @@ class Router:
                 model_id, status, ms, f"rejected (not retryable): {detail}"
             )
         if payload.get("_local_fault"):
-            detail = str(payload.get("error", ""))[:200]
             logger.error(
                 "local-fault model=%s op_class=%s ms=%.0f detail=%s "
                 "(not counted against the model: this computer could not reach "
@@ -626,7 +677,6 @@ class Router:
             # that is set shorter.
             self._on_transient_fail(model_id, hung=ms >= min(
                 self.cfg.overload_p95_ms, 950.0 * self.request_timeout(op_class)))
-        detail = str(payload.get("error", payload.get("detail", "")))[:200]
         logger.warning(
             "transient model=%s op_class=%s status=%s ms=%.0f detail=%s",
             model_id, op_class, status, ms, detail or "(empty)",
@@ -647,21 +697,30 @@ class Router:
             why = self.exclusion_reason(m, op_class)
             if why is not None:
                 excluded[m] = why
-                continue
-            eligible.append((m, self.index.score(m, op_class)))
-        eligible.sort(
-            key=lambda t: rank_key(
-                t[0], t[1], self.cfg.overload_p95_ms, self.cfg.tier_overrides
-            )
-        )
-        return [m for m, _ in eligible], excluded
+            else:
+                eligible.append(m)
+        return sorted(eligible, key=lambda m: self._rank_key(m, op_class)), excluded
+
+    def _rank_key(self, model_id: str, op_class: str) -> tuple:
+        return rank_key(model_id, self.index.score(model_id, op_class),
+                        self.cfg.overload_p95_ms, self.cfg.tier_overrides)
 
     def probe(
         self, model_id: str, op_class: str, messages: list[dict],
         timeout: Optional[float] = None,
-    ) -> bool:
-        """Did the model answer the test question?"""
-        return self.probe_verdict(model_id, op_class, messages, timeout)[0] == "pass"
+    ) -> Attempt:
+        """Ask the test question."""
+        body = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": 4096,
+            "temperature": 0,
+            "stream": False,
+        }
+        return self.dial(
+            model_id, body, op_class, source="probe",
+            timeout=self.probe_timeout(op_class) if timeout is None else timeout,
+        )[1]
 
     def probe_verdict(
         self, model_id: str, op_class: str, messages: list[dict],
@@ -673,18 +732,8 @@ class Router:
           unusable  404 or 410: listed, but not served
           rejected  it refused the question or answered in the wrong form
           busy      anything else. It says nothing about what the model can do"""
-        body = {
-            "model": model_id,
-            "messages": messages,
-            "max_tokens": 4096,
-            "temperature": 0,
-            "stream": False,
-        }
-        payload, att = self.dial(
-            model_id, body, op_class, source="probe",
-            timeout=self.probe_timeout(op_class) if timeout is None else timeout,
-        )
-        if payload is None or att.status != OK:
+        att = self.probe(model_id, op_class, messages, timeout)
+        if att.status != OK:
             status = str(att.status or "")
             if status in ("http-404", "http-410"):
                 return "unusable", f"not servable ({status})"
@@ -703,8 +752,21 @@ class Router:
         op_class: str,
         probe_messages: Optional[list[dict]] = None,
     ) -> RouteResult:
-        """One request, in three rounds within total_budget_s: the models in their order,
-        then those that pass a test question now, then the rest."""
+        """One request. Remembers for /health whether it failed because of the key."""
+        result = self._route(candidates, body, op_class, probe_messages)
+        self._failed_for_key = not result.ok and any(
+            a.status in ("http-401", "http-403") for a in result.attempts)
+        return result
+
+    def _route(
+        self,
+        candidates: list[str],
+        body: dict,
+        op_class: str,
+        probe_messages: Optional[list[dict]],
+    ) -> RouteResult:
+        """Three rounds within total_budget_s: the models in their order, then those that
+        pass a test question now, then the rest."""
         result = RouteResult(ok=False)
         request_id = uuid.uuid4().hex
         deadline = time.monotonic() + self.cfg.total_budget_s
@@ -726,6 +788,13 @@ class Router:
             if payload is not None and att.status == OK:
                 return True, att, payload
             return False, att, None
+
+        def _key_is_wrong() -> bool:
+            """Every try says so, and no model ever answered. If one has, the others can be
+            closed to this key: behind a gateway each model can have a lock of its own."""
+            return (bool(result.attempts)
+                    and all(a.status == "http-401" for a in result.attempts)
+                    and not any(self.index.last_success_ts(m, op_class) for m in candidates))
 
         order, result.excluded = self.ranked_with_reasons(candidates, op_class)
         for model_id in order[: self.cfg.max_attempts]:
@@ -754,24 +823,27 @@ class Router:
         result.refused = (
             op_class not in FIXED_FORM_OPS and bool(result.attempts)
             and all(a.status in REJECT_STATUS_NAMES for a in result.attempts))
-        if result.refused:
+        if result.refused or _key_is_wrong():
             return result
 
+        asked = {a.model_id for a in result.attempts}
         if probe_messages:
-            # The evidence may be old, so ask now. Also models that rest: a new key shows
-            # only when something tries it. The box keeps time for the last round.
+            # The evidence may be old, so ask now, also models that rest. Those come first
+            # that this request has not asked. The box keeps time for the last round.
             reprobe_box = time.monotonic() + max(15.0, _remaining() * 0.25)
 
             def _box_left() -> float:
                 return reprobe_box - time.monotonic()
 
             fresh: list[str] = []
-            for model_id in candidates:
-                if (len(fresh) >= self.cfg.reprobe_top_n
+            tested = 0
+            for model_id in sorted(candidates, key=lambda m: (
+                    m in asked, self._rank_key(m, op_class))):
+                if (tested >= self.cfg.reprobe_top_n
                         or _remaining() <= 1.0 or _box_left() <= 1.0):
                     break
-                b = self.index.breaker_get(model_id)
-                if b["state"] == "gone":
+                if (self.index.breaker_get(model_id)["state"] == "gone"
+                        or self.quota_left(model_id) > 0):
                     continue
                 probe_left = min(_remaining(), _box_left())
                 if probe_left < self.cfg.min_useful_dial_s:
@@ -782,12 +854,19 @@ class Router:
                                 f"{self.cfg.min_useful_dial_s}s")
                     )
                     continue
-                if self.probe(model_id, op_class, probe_messages,
-                              timeout=min(self.probe_timeout(op_class),
-                                          probe_left)):
+                tested += 1
+                att = self.probe(model_id, op_class, probe_messages,
+                                 timeout=min(self.probe_timeout(op_class),
+                                             probe_left))
+                if att.status == OK:
                     fresh.append(model_id)
+                    continue
+                result.attempts.append(att)
+                if _key_is_wrong():
+                    return result
             reprobed_any = bool(fresh)
             for model_id in fresh:
+                asked.add(model_id)
                 left = _remaining()
                 if left <= 1.0:
                     result.attempts.append(
@@ -811,11 +890,9 @@ class Router:
                     )
                     return result
 
-        if self.cfg.sweep_on_total_miss and not result.ok:
-            dialed = {a.model_id for a in result.attempts}
+        if self.cfg.sweep_on_total_miss:
             # Everything failed, so the rules have not helped. Ask the models that they
             # leave out too, but none that this request has asked already.
-            swept_any = False
             swept_count = 0
             seen = set(order)
             sweep_order = order[self.cfg.max_attempts:] + [
@@ -824,7 +901,7 @@ class Router:
             for model_id in sweep_order:
                 if swept_count >= self.cfg.sweep_max_models:
                     break
-                if model_id in dialed:
+                if model_id in asked:
                     continue
                 _b = self.index.breaker_get(model_id)
                 # One that rests would most likely fail again, and its rest would start anew.
@@ -841,22 +918,13 @@ class Router:
                                 f"{self.cfg.min_useful_dial_s}s")
                     )
                     continue
-                payload, att = self.dial(
-                    model_id, body, op_class, source="sweep",
-                    timeout=min(self.request_timeout(op_class), left),
-                    request_id=request_id,
-                )
-                result.attempts.append(att)
-                swept_any = True
+                ok, att, payload = _dial(model_id, "sweep", grant_s=left)
+                result.swept = True
                 swept_count += 1
-                if payload is not None and att.status == OK:
-                    result.swept = True
+                if ok:
                     result.ok, result.model_id, result.response = (
                         True, model_id, payload,
                     )
                     return result
-                dialed.add(model_id)
-            if swept_any:
-                result.swept = True
 
         return result

@@ -130,6 +130,95 @@ def test_a_wrong_key_is_named_and_a_right_one_works_at_once(provider):
     assert _ask().status_code == 200
 
 
+def test_a_wrong_key_ends_the_first_round_and_leaves_no_trace(provider):
+    names = [f"v/m-{100 + n}b" for n in range(100)]
+    key = ["wrong"]
+    A.ROUTER._api_key = lambda: key[0]
+    provider.models = {m: (401, {"error": "unauthorized"}) for m in names}
+    for _ in range(4):
+        provider.bodies.clear()
+        r = _ask()
+        assert r.status_code == 503 and "check API key" in r.json()["error"]["message"]
+        assert [t["model_id"] for t in r.json()["models_tried"]] == provider.asked
+        assert len(provider.asked) == 8
+    provider.models = {m: _answer(HELLO) for m in names}
+    key[0] = "right"
+    assert A.ROUTER.ranked_with_reasons(names, "chat") == (sorted(names), {})
+    assert _ask().headers["x-mesh-routed-model"] == "v/m-100b"
+
+
+@pytest.mark.parametrize("answered_before", [False, True])
+def test_models_that_are_closed_to_the_key_do_not_block_the_others(provider, answered_before):
+    """Behind a gateway each model can have a key of its own, and that one can expire."""
+    closed = [f"v/closed-{100 + n}b" for n in range(12)]
+    provider.models = {**{m: (401, {"error": "expired"}) for m in closed},
+                       "v/works-8b": _answer(HELLO)}
+    A.INDEX.sync_catalog("nim", set(provider.models))
+    if answered_before:
+        for m in closed:
+            A.INDEX.record(m, "chat", "request", "ok", 5.0)
+    assert [_ask().status_code for _ in range(3)] == [200 if answered_before else 503, 200, 200]
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_health_names_a_refused_key_until_there_is_another_one(provider, code):
+    key = ["wrong"]
+    A.ROUTER._api_key = lambda: key[0]
+    with TestClient(A.app) as client:
+        assert client.get("/health").status_code == 200
+        provider.models = {m: (code, {"error": "no"}) for m in MODELS}
+        _ask()
+        r = client.get("/health")
+        assert r.status_code == 503 and "key" in r.json()["problems"]
+        key[0] = "right"
+        assert "key" not in client.get("/health").json().get("problems", {})
+
+
+def test_an_outage_costs_at_most_24_requests_and_names_them_all(provider):
+    provider.models = {f"v/m-{100 + n}b": (503, {"error": "overloaded"}) for n in range(100)}
+    for _ in range(4):
+        provider.bodies.clear()
+        r = _ask()
+        assert r.status_code == 503 and "overloaded" in r.json()["error"]["message"]
+        assert 0 < len(provider.bodies) <= 24
+        assert [t["model_id"] for t in r.json()["models_tried"]] == provider.asked
+
+
+@pytest.mark.parametrize("code,reason", [
+    (401, "check API key"), (403, "check API key"), (503, "overloaded")])
+def test_the_error_still_has_a_reason_when_every_model_rests(provider, code, reason):
+    provider.models = {m: (code, {"error": "overloaded"}) for m in MODELS}
+    for _ in range(5):
+        r = _ask()
+    assert A.ROUTER.ranked(list(MODELS), "chat") == []
+    assert reason in r.json()["error"]["message"] and r.json()["models_tried"]
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("key", ["{}\nmore", "{}\r\nmore", "\u201c{}\u201d"])
+def test_a_key_that_can_not_be_sent_is_named_and_not_shown(
+        tmp_path, monkeypatch, caplog, key, known):
+    """The text of an exception about it holds the whole key."""
+    secret, nobody = "canary-key-0123456789", "http://127.0.0.1:9/v1"
+    monkeypatch.setenv("NVIDIA_API_KEY", key.format(secret))
+    index = Index(tmp_path / "key.db")
+    if known:
+        index.sync_catalog("nim", {"v/works-8b"})
+    monkeypatch.setitem(A.CFG["provider"], "base_url", nobody)
+    monkeypatch.setattr(A, "INDEX", index)
+    monkeypatch.setattr(A, "ROUTER", Router(index, nobody, A._api_key))
+    monkeypatch.setattr(A, "_state_dir", lambda: tmp_path)
+    with TestClient(A.app, raise_server_exceptions=False) as client:
+        ask = {"messages": [{"role": "user", "content": "hi"}]}
+        chats = [client.post("/v1/chat/completions", json={"model": m, **ask})
+                 for m in ("auto/chat", "v/works-8b")]
+        pages = [client.post("/mesh/probe"), client.get("/mesh/discovery"), client.get("/health")]
+    for r in chats:
+        assert r.status_code == 503 and "NVIDIA_API_KEY" in r.json()["error"]["message"]
+    files = [f.read_bytes().decode(errors="replace") for f in tmp_path.rglob("*") if f.is_file()]
+    assert secret not in "".join([caplog.text, *files, *(r.text for r in chats + pages)])
+
+
 def test_the_first_request_reads_the_model_list_and_later_ones_do_not(provider):
     _ask()
     _ask()
@@ -202,6 +291,47 @@ def test_a_streamed_tool_call_carries_its_index(provider):
         "role": "assistant", "tool_calls": [{"index": 0, **call}]}
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("answer", [
+    {"choices": [{"message": HELLO}, None]},
+    {"choices": [{"message": HELLO}, {"message": None}]},
+    {"choices": [{"message": {**HELLO, "tool_calls": [None]}}]},
+    {"choices": [{"message": {"content": [{"type": "text", "text": "Hello."}]}}]},
+])
+def test_no_answer_in_an_odd_form_reaches_the_client(provider, stream, answer):
+    provider.models["v/busy-120b"] = (200, answer)
+    r = _ask(stream=stream)
+    assert r.status_code == 200 and r.headers["x-mesh-routed-model"] == "v/works-8b"
+    assert _ask("v/busy-120b", stream=stream).status_code == 502
+
+
+@pytest.mark.parametrize("content", [None, 5])
+def test_a_message_without_a_text_does_not_end_the_request(provider, content):
+    """The log line about the empty answer of v/silent-31b shows the last message."""
+    with TestClient(A.app) as client:
+        r = client.post("/v1/chat/completions", json={
+            "model": "auto/chat", "messages": [{"role": "user", "content": content}]})
+    assert r.status_code == 200 and r.headers["x-mesh-routed-model"] == "v/works-8b"
+
+
+def test_a_model_name_in_any_script_can_answer(provider):
+    provider.models = {"v/\u6a21\u578b-120b": _answer(HELLO)}
+    r = _ask()
+    assert r.status_code == 200
+    assert r.headers["x-mesh-routed-model"] == "v/%E6%A8%A1%E5%9E%8B-120b"
+
+
+@pytest.mark.parametrize("broken", [
+    {"required": None}, {"required": True}, {"properties": ["a"]},
+    {"properties": {"a": {"type": {}}}}, {"properties": {"a": {"enum": None}}},
+])
+def test_a_broken_schema_does_not_end_the_request(provider, broken):
+    provider.models = {"v/works-8b": _answer({"role": "assistant", "content": '{"a": 1}'})}
+    r = _ask(response_format={"type": "json_schema", "json_schema": {
+        "name": "x", "schema": {"type": "object", **broken}}})
+    assert r.status_code == 200
+
+
 @pytest.mark.parametrize("body", [
     b"{nope", b"[]", b'{"model": "auto/chat"}',
     b'{"model": "auto/chat", "messages": ["hi"]}',
@@ -226,3 +356,37 @@ def test_a_web_page_can_not_spend_the_key(provider, origin, status):
             {"model": "auto/chat", "messages": [{"role": "user", "content": "hi"}]}))
     assert r.status_code == status
     assert bool(provider.bodies) is (status == 200)
+
+
+@pytest.mark.parametrize("host,status", [
+    ("example.com", 403), ("evil.example.com:8002", 403), ("127.0.0.1.example.com", 403),
+    ("localhost.example.com:8002", 403), ("example.com.", 403), ("[", 403),
+    ("127.0.0.1:8002", 200), ("localhost:8002", 200), ("[::1]:8002", 200), ("LocalHost", 200),
+    ("mesh:8002", 200), ("", 200),
+])
+def test_a_page_that_calls_this_computer_by_its_own_name_reads_nothing(provider, host, status):
+    """For the browser such a page and this server are one site, so there is no Origin."""
+    with TestClient(A.app) as client:
+        for path in ("/v1/models", "/health", "/mesh/status", "/mesh/models",
+                     "/mesh/exclusions", "/mesh/discovery"):
+            assert client.get(path, headers={"host": host}).status_code == status, path
+
+
+def test_there_are_no_pages_besides_the_ones_in_the_docs(provider):
+    """FastAPI adds these by itself, without the check for foreign pages."""
+    with TestClient(A.app) as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(path).status_code == 404, path
+
+
+@pytest.mark.parametrize("ending", ["localhost", "internal"])
+def test_a_container_can_call_this_computer_by_its_name(provider, ending):
+    with TestClient(A.app) as client:
+        r = client.get("/v1/models", headers={"host": f"this-computer.{ending}:8002"})
+    assert r.status_code == 200
+
+
+def test_a_server_that_others_may_reach_can_have_any_name(provider, monkeypatch):
+    monkeypatch.setitem(A.CFG["listen"], "host", "0.0.0.0")
+    with TestClient(A.app) as client:
+        assert client.get("/v1/models", headers={"host": "mesh.example.com"}).status_code == 200

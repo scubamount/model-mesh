@@ -7,6 +7,7 @@ throttle window and polluting every sibling's samples with self-inflicted
 capped, and never shortened.
 """
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -105,6 +106,23 @@ def test_short_pause_waits_then_dials(tmp_path):
     assert att.status == "ok"
     assert time.monotonic() - t0 >= 0.15  # actually waited out the window
     assert calls == ["m-a"]
+
+
+def test_a_longer_pause_that_starts_during_the_wait_is_waited_out_too(tmp_path, monkeypatch):
+    """Several requests wait at the same time, and another one can get a 429."""
+    _, r = _mk(tmp_path, lambda *a: (200, {"choices": [{"message": {
+        "content": '{"facts":["x"]}'}}]}))
+    now = [1000.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+        r._provider_pause_until = 1008.0
+
+    monkeypatch.setattr("model_mesh.router.time", SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: now[0], sleep=sleep))
+    r._provider_pause_until = 1003.0
+    _, att = r.dial("m-a", BODY, "retain", "request", timeout=30.0)
+    assert att.status == "ok" and now[0] == 1008.0
 
 
 def test_skipped_pause_records_no_sample(tmp_path):

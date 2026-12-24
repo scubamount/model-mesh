@@ -583,6 +583,17 @@ def test_resolve_api_key_falls_back_to_file(tmp_path, monkeypatch):
     assert resolve_api_key("MISSING_VAR", f) == ""
 
 
+@pytest.mark.parametrize("end", ["\n", "\r", "\r\n", " "])
+def test_a_line_break_at_the_end_of_the_key_is_no_part_of_it(tmp_path, monkeypatch, end):
+    from model_mesh.config import resolve_api_key
+    f = tmp_path / ".env"
+    f.write_bytes(f"NVIDIA_API_KEY=file-key{end}".encode())
+    monkeypatch.setenv("NVIDIA_API_KEY", end)
+    assert resolve_api_key("NVIDIA_API_KEY", f) == "file-key"
+    monkeypatch.setenv("NVIDIA_API_KEY", f"env-key{end}")
+    assert resolve_api_key("NVIDIA_API_KEY", f) == "env-key"
+
+
 def test_reject_is_logged_with_upstream_reason(index, caplog):
     """A 4xx must surface the upstream's REASON, not just the status code.
 

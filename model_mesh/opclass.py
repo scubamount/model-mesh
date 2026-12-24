@@ -176,22 +176,32 @@ def probe_messages(op_class: str) -> list[dict]:
     return messages
 
 
-def parse_content(response: dict) -> Optional[str]:
-    try:
-        msg = response["choices"][0]["message"]
-    except (KeyError, IndexError, TypeError):
-        return None
-    return msg.get("content")
+def _is_message(message) -> bool:
+    """`content` is a text or null, `tool_calls` a list of objects or null."""
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str | None):
+        return False
+    calls = message.get("tool_calls") or []
+    return isinstance(calls, list) and all(isinstance(c, dict) for c in calls)
 
 
-def _tool_calls(response: dict) -> list:
-    """The tool calls of the answer. With tools, an answer without text is a right one."""
+def _first_message(response) -> dict:
+    """The message of the first choice, or {} when a choice is not in the OpenAI form."""
     try:
-        msg = response["choices"][0]["message"]
-    except (KeyError, IndexError, TypeError):
-        return []
-    calls = msg.get("tool_calls")
-    return calls if isinstance(calls, list) else []
+        messages = [choice["message"] for choice in response["choices"]]
+    except (KeyError, TypeError):
+        return {}
+    return messages[0] if messages and all(map(_is_message, messages)) else {}
+
+
+def parse_content(response) -> Optional[str]:
+    return _first_message(response).get("content")
+
+
+def _has_tool_call(message: dict) -> bool:
+    """With tools, an answer without text is a right one."""
+    calls = message.get("tool_calls") or []
+    return bool(calls) and all(
+        isinstance(c.get("function") or c.get("custom"), dict) for c in calls)
 
 
 def _strip_fences(text: str) -> str:
@@ -256,16 +266,20 @@ def check_against_schema(parsed, schema: dict) -> tuple[bool, str]:
     return True, "ok"
 
 
-def check_fidelity(response: dict, op_class: str,
+def check_fidelity(response, op_class: str,
                    request_body: Optional[dict] = None) -> tuple[bool, str]:
-    """Is this an answer? Returns (yes, reason).
+    """Is this an answer? Returns (yes, reason). A model can send anything, so no form
+    of it may end in an exception.
 
     There must be text or a tool call. With a schema, the text must be JSON that fits.
     The two JSON lanes have a fixed form, and an empty `creates`, `updates` and
     `deletes` is a right answer there: nothing had to change."""
-    content = parse_content(response)
+    message = _first_message(response)
+    if not message:
+        return False, "the answer is not in the OpenAI form"
+    content = message.get("content")
     if not content or not content.strip():
-        if _tool_calls(response):
+        if _has_tool_call(message):
             return True, "ok"
         return False, "empty content (reasoning-only or no output)"
 
@@ -274,12 +288,15 @@ def check_fidelity(response: dict, op_class: str,
 
     try:
         parsed = json.loads(_strip_fences(content))
-    except (json.JSONDecodeError, ValueError):
+    except (ValueError, RecursionError):
         return False, "content is not valid JSON (markdown/prose leak)"
 
     schema = caller_schema(request_body)
     if schema is not None:
-        return check_against_schema(parsed, schema)
+        try:
+            return check_against_schema(parsed, schema)
+        except (AttributeError, TypeError):
+            return True, "ok"      # the schema of the request is broken, not the answer
 
     if op_class == "consolidation":
         if not isinstance(parsed, dict):

@@ -50,3 +50,10 @@ def test_pass_survives_one_probe_raising():
     out = run_score_pass(CFG, r, candidates_for=candidates_for, top_n=6)
     assert out["auto/x0"]["m0-3"] == "error"       # lane continues, no raise
     assert out["auto/x1"]["m1-4"] == "pass"
+
+
+def test_pass_tests_the_largest_models_and_not_the_first_in_the_list():
+    pool = ["v/a-8b", "v/b-8b", "v/named-best", "v/z-400b"]
+    cfg = {"aliases": {"auto/x": {}}, "router": {"tier_overrides": {"v/named-best": 5}}}
+    out = run_score_pass(cfg, FakeRouter(), candidates_for=lambda *a: pool, top_n=2)
+    assert list(out["auto/x"]) == ["v/named-best", "v/z-400b"]

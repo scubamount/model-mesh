@@ -58,7 +58,7 @@ curl http://127.0.0.1:8002/v1/chat/completions \
 
 In a program that speaks to OpenAI, set the base URL to `http://127.0.0.1:8002/v1` and the model to `auto/chat`. If it wants a key, type anything: the server uses its own.
 
-NVIDIA offers these hosted models for trying out, not for production. Read [its trial terms](https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf).
+NVIDIA offers these hosted models for trying out, not for production. [Its trial terms](https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf) also forbid personal and confidential data.
 
 For another provider, write this to `~/.model-mesh/config.yaml`. The provider must have `/models` and `/chat/completions` in the OpenAI form.
 
@@ -71,15 +71,15 @@ provider:
 
 ## How it works
 
-1. The first request reads the provider's model list. Models that do not chat, such as speech or embedding models, are left out by name.
+1. The first request reads the provider's model list. Models whose names say speech, embedding or another job than chat are left out.
 2. Models that answered in their last 20 tries come first: the larger before the smaller, and with the same size the faster one. The size comes from the name, such as `120b`.
-3. The server asks them in this order until one answers or 280 seconds are over. An answer counts when it is not empty. If the request has a JSON schema, the answer must fit it.
+3. The server asks them in this order until one answers, 24 have failed or 280 seconds are over. An answer counts when it is not empty. If the request has a JSON schema, the answer must fit its top level.
 4. When the provider says "slow down" (429), the server waits as long as it asks, up to 60 seconds. All models share your key, so it does not ask another one in that time.
 5. The results go into a SQLite file in `~/.model-mesh`: model names, times and status codes. Your texts are not in it.
 
 ## Limits
 
-- A model that hangs costs 90 seconds before the next one is asked. Three of them use up the time of a request, and it ends with an error. If you want short answers, [set a shorter limit](docs/settings.md#time-limits).
+- A model that hangs costs about 90 seconds before the next one is asked. Three of them use up the time of a request, and it ends with an error. If you want short answers, [set a shorter limit](docs/settings.md#time-limits).
 - The server checks that an answer is there, not that it is right. The size in a name is only a guess at quality. You can [name the models yourself](docs/settings.md#aliases).
 - An answer comes in one piece, also when a program asks for a stream.
 - When a model fails, your text also goes to the next one. All models belong to the one provider in your settings.

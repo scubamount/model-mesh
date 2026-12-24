@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS samples (
     latency_ms   REAL,                   -- NULL when the call never returned
     status       TEXT NOT NULL,          -- 'ok' | 'http-429' | 'timeout' | 'parse-fail' | ...
     payload_chars INTEGER,
-    request_id   TEXT                    -- groups attempts of ONE cascade; NULL for pre-2026-08-18 rows
+    request_id   TEXT                    -- the same for all tries of one request
 );
 CREATE INDEX IF NOT EXISTS idx_samples_model_ts ON samples (model_id, ts);
 CREATE INDEX IF NOT EXISTS idx_samples_request ON samples (request_id);
@@ -97,8 +97,8 @@ class Index:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
-        # An older file has no request_id. The column has to be there before the
-        # schema makes an index on it.
+        # A file can lack request_id. The column has to be there before the schema
+        # makes an index on it.
         has_samples = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='samples'"
         ).fetchone()
@@ -343,6 +343,13 @@ class Index:
                 model_id, cur["state"], cur["consec_fails"],
                 cur["cooldown_s"], cur["cooldown_until"],
             )
+            self._conn.commit()
+
+    def end_auth_rests(self) -> None:
+        """For another key, which may do what the last one might not."""
+        with self._lock:
+            self._conn.execute("UPDATE breaker SET state='healthy', cooldown_until=0"
+                               " WHERE state='auth'")
             self._conn.commit()
 
     def breaker_all(self) -> dict[str, dict]:

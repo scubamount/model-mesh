@@ -4,7 +4,7 @@
 
 ## Which models an alias stands for
 
-The first request reads the provider's `/models` list. An alias stands for every model in that list, except the names that its `exclude` patterns match. The patterns that ship leave out models for speech, images, video, embedding, ranking and safety checks, and a few models for one narrow job.
+The first request reads the provider's `/models` list. An alias stands for every model in that list, except the names that its `exclude` patterns match. The patterns that ship leave out models for speech, images, video, embedding, ranking and safety checks, and a few models for one narrow job. They only see the name. Where that is not enough, make [an alias of your own](settings.md#aliases).
 
 A listed model is not always one that works. Providers keep retired models in the list. When a model answers with 404 or 410, it is marked as gone and not asked again.
 
@@ -39,7 +39,7 @@ These rules take a model out of the order for a while. The names are the ones in
 |---|---|---|
 | `gone` | it answered 404 or 410, or left the provider's list | until a discovery pass brings it back |
 | `quota_cooldown` | it answered 429 | as long as `Retry-After` says, at least 10 seconds. Without that header 1 second, doubling up to 30 minutes |
-| `breaker_cooldown` | it hung once, or failed three times in a row | 30 seconds, doubling up to 5 minutes. After 401 or 403: 5 minutes |
+| `breaker_cooldown` | it hung once, or failed three times in a row | 30 seconds, doubling up to 5 minutes. After 401 or 403: 5 minutes, or until there is another key |
 | `reject` | it refused the test question or a request of the memory tool: 400, 413 or 422 | 7 days, or until it answers one |
 | `fidelity_cooldown` | two answers in a row did not pass the check below | 60 seconds, doubling up to 15 minutes, or until one passes |
 | `success_floor` | fewer than half of its tries worked, from 4 tries on | until newer tries change that, at most 24 hours |
@@ -51,21 +51,21 @@ A model "hangs" when a failed try took 20 seconds or its whole time limit. One i
 
 When a cooldown is over, the model gets one try. If that works, it is back.
 
-A chat that a model refuses with 400, 413 or 422 changes nothing for that model, because the next chat looks different.
+A chat that a model refuses with 400, 413 or 422 changes nothing for that model, because the next chat looks different. A 401 or 403 is about your key, so it does not count as a failure.
 
 ## One request
 
-A request has 280 seconds. Each model gets up to 90 of them.
+A request has 280 seconds. Each model gets up to 90 of them. When its first bytes come late, it can take longer.
 
-1. **In order.** The server asks up to 8 models, one after the other. If all of them refuse a chat with 400, 413 or 422, the request itself is wrong. It ends here with a 400.
-2. **A quick look.** If all of them failed, the evidence may be old. The server sends a test question to the models, also to those that rest, and asks up to 4 that pass. The test questions take at most a quarter of the time that is left.
+1. **In order.** The server asks up to 8 models, one after the other. If all of them refuse a chat with 400, 413 or 422, the request itself is wrong. It ends here with a 400. If all of them answer 401 and no model has ever answered, the key is wrong. It ends here with a 503.
+2. **A quick look.** If all of them failed, the evidence may be old. The server sends a test question to up to 4 models, first to those that it has not asked, also when they rest after a failure. Then it asks the ones that pass. The test questions get a quarter of the time that is left, at least 15 seconds.
 3. **The rest.** Then it asks up to 12 of the models that it has not asked yet, also those that a rule leaves out. It skips models that are gone or rest after a failure.
 
-After that, the answer is a 503 with every try in `models_tried`. The server does not start a try with less than 12 seconds left: it could not finish, and would count against the model.
+After that, the answer is a 503 with every failed try in `models_tried`. The server does not start a try with less than 12 seconds left: it could not finish, and would count against the model.
 
 ## What counts as an answer
 
-- **For a chat**, a text that is not empty, or a tool call. The same is true for a request that names one model.
+- **For a chat**, a text that is not empty, or a tool call, in the OpenAI form. The same is true for a request that names one model.
 - **With a JSON schema** in `response_format`, the text must be JSON that fits the top level of the schema: its type, the required keys, and the type and allowed values of each key. Deeper levels are not checked.
 - **`auto/retain` and `auto/consolidation`** expect the JSON of the memory tool that they are made for, also without a schema.
 

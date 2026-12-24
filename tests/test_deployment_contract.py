@@ -10,10 +10,11 @@ capability that does not exist.
 from __future__ import annotations
 
 import ast
-import importlib
 import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,18 @@ def test_installer_adopts_an_existing_install():
     )
 
 
+def test_installer_escapes_the_folders_in_the_plists():
+    """launchd can not read a file with a bare & from the name of a folder."""
+    text = INSTALLER.read_text()
+    plists = re.findall(r"<<EOF\n(.*?)\nEOF\n", text, re.DOTALL)
+    assert len(plists) == 2
+    assert not any(raw in p for p in plists for raw in ("$REPO_DIR", "$MESH_HOME"))
+    xml = next(line for line in text.splitlines() if line.startswith("xml() "))
+    out = subprocess.run(["sh", "-c", xml + '; xml "R&D <1>"'],
+                         capture_output=True, text=True, check=True).stdout
+    assert out == "R&amp;D &lt;1>"
+
+
 @pytest.mark.parametrize("key", ["db_path"])
 def test_state_paths_live_under_the_state_dir(key):
     """db, config and key-fallback must derive from one root, so MESH_HOME
@@ -100,6 +113,21 @@ def test_mesh_home_relocates_every_state_path():
         assert path.startswith("/tmp/mesh-relocation-probe"), (
             f"{path} ignored MESH_HOME — state would split across two dirs"
         )
+
+
+def test_a_new_start_ends_the_rests_for_the_last_key(tmp_path):
+    """A key from the environment can only change with a new start."""
+    from model_mesh.index import Index
+    index = Index(tmp_path / "mesh.db")
+    index.ensure_model("v/a")
+    index.breaker_set("v/a", state="auth", cooldown_until=time.time() + 300)
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import model_mesh.app as A; print(A.ROUTER.exclusion_reason('v/a', 'chat'))"],
+        capture_output=True, text=True, check=True, cwd=REPO,
+        env=dict(os.environ, MESH_HOME=str(tmp_path)),
+    ).stdout
+    assert out == "None\n"
 
 
 def test_discovery_job_survives_boot_ordering():

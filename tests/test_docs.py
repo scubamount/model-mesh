@@ -38,7 +38,8 @@ def test_the_numbers_in_the_readme_are_the_shipped_ones():
     assert cfg.breaker_threshold == 3
     for text in (
         f"an empty answer or {one_try} without one",
-        f"A model that hangs costs {one_try}",
+        f"A model that hangs costs about {one_try}",
+        f"{cfg.max_attempts + cfg.reprobe_top_n + cfg.sweep_max_models} have failed "
         f"or {cfg.total_budget_s:.0f} seconds are over",
         f"left out for {cfg.breaker_cooldown_s:.0f} seconds, then longer, "
         f"up to {cfg.breaker_cooldown_max_s / 60:.0f} minutes",
