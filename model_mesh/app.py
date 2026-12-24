@@ -13,14 +13,15 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 
 from .config import load_config, resolve_api_key
 from .discovery import candidates_for, discover, fetch_catalog
 from .index import OK, Index
-from .opclass import probe_messages
+from .opclass import DEFAULT_OP_CLASS, probe_messages
 from .quality import (
     BUCKET_FAILING,
     BUCKET_HEALTHY,
@@ -29,7 +30,7 @@ from .quality import (
     availability_bucket,
 )
 from .quality import tier as quality_tier
-from .router import Router, RouterConfig
+from .router import REJECT_STATUS_NAMES, Router, RouterConfig
 from .scorer import run_score_pass
 
 _BUCKET_NAMES = {
@@ -119,18 +120,81 @@ async def _lifespan(_app: FastAPI):
             task.cancel()
 
 
-app = FastAPI(title="model-mesh", lifespan=_lifespan)
+def _no_web_pages(request: Request) -> None:
+    """A web page that is open in a browser can send requests to this port too,
+    and would use up the key's quota. A browser names the page in Origin, or
+    says "null" when the page hides."""
+    origin = request.headers.get("origin", "")
+    page = urlsplit(origin)
+    if origin == "null" or (page.scheme in ("http", "https")
+            and page.hostname not in ("127.0.0.1", "localhost", "::1")):
+        raise HTTPException(403, "requests from web pages are refused")
+
+
+app = FastAPI(title="model-mesh", lifespan=_lifespan,
+              dependencies=[Depends(_no_web_pages)])
 
 
 def _alias_cfg(model: str) -> dict | None:
     return CFG["aliases"].get(model)
 
 
+async def _candidates(alias: dict) -> list[str]:
+    """The alias's pool. A new install knows no models yet, so its first
+    request reads the provider's list."""
+    name = CFG["provider"]["name"]
+    if not INDEX.live_models(name):
+        INDEX.sync_catalog(name, await asyncio.to_thread(
+            fetch_catalog, CFG["provider"]["base_url"], _api_key()))
+    return candidates_for(INDEX, name, alias)
+
+
+def _as_events(answer: dict) -> str:
+    """A finished answer in the form a streaming client reads: the whole text
+    in one event, the end in a second."""
+    head = {**answer, "object": "chat.completion.chunk"}
+    usage = head.pop("usage", None)
+    text, end = [], []
+    for i, choice in enumerate(answer.get("choices") or []):
+        delta = {k: v for k, v in choice["message"].items() if v is not None}
+        if delta.get("tool_calls"):
+            delta["tool_calls"] = [
+                {"index": n, **call} for n, call in enumerate(delta["tool_calls"])]
+        text.append({"index": i, "delta": delta, "finish_reason": None})
+        end.append({"index": i, "delta": {},
+                    "finish_reason": choice.get("finish_reason") or "stop"})
+    events = [{**head, "choices": text}, {**head, "choices": end, "usage": usage}]
+    return "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+
+
+def _error(status: int, message: str, **evidence) -> JSONResponse:
+    """An error in the form that OpenAI clients show to their user."""
+    return JSONResponse({"error": {"message": message, "type": "model_mesh"},
+                         **evidence}, status_code=status)
+
+
+def _reply(answer: dict, stream: bool, headers: dict | None = None) -> Response:
+    if stream:
+        return Response(_as_events(answer), media_type="text/event-stream",
+                        headers=headers)
+    return JSONResponse(answer, headers=headers)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
-    body = await request.json()
-    model = (body.get("model") or "").strip()
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if not (isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):
+        return _error(400, "the request must be a JSON object with a list of messages")
+    model = str(body.get("model") or "").strip()
     alias = _alias_cfg(model)
+    # The provider is always asked for the whole answer. Once the first words
+    # of an answer are out, it is too late to change to the next model.
+    stream = bool(body.pop("stream", False))
+    body.pop("stream_options", None)
 
     # The router waits for the network. In a thread, so that the other addresses
     # still answer.
@@ -140,31 +204,34 @@ async def chat_completions(request: Request):
         )
         # An answer in the wrong form has a payload too, so look at the status.
         if payload is not None and att.status == OK:
-            return JSONResponse(payload)
-        return JSONResponse(
-            {"error": "upstream failure", "attempt": vars(att)}, status_code=502
-        )
+            return _reply(payload, stream)
+        return _error(400 if att.status in REJECT_STATUS_NAMES else 502,
+                      f"{model}: {att.status} {att.detail}", attempt=vars(att))
 
-    op_class = alias.get("op_class", "retain")
-    pool = candidates_for(INDEX, CFG["provider"]["name"], alias)
+    op_class = alias.get("op_class", DEFAULT_OP_CLASS)
+    try:
+        # All of them. The router makes the order, and its last round needs the rest.
+        pool = await _candidates(alias)
+    except Exception as e:  # noqa: BLE001
+        return _error(503, "the provider's model list can not be read: "
+                           f"{type(e).__name__}: {e}")
+    if not pool:
+        return _error(503, f"no model in the provider's list fits {model}: "
+                           "check its include and exclude patterns")
     result = await asyncio.to_thread(
         ROUTER.route, pool, body, op_class, probe_messages(op_class)
     )
     _record_exclusions(model, op_class, len(pool), result)
     if result.ok:
-        resp = JSONResponse(result.response)
-        resp.headers["x-mesh-routed-model"] = result.model_id or ""
-        resp.headers["x-mesh-attempts"] = str(len(result.attempts))
-        return resp
-    return JSONResponse(
-        {
-            "error": f"all candidates failed for {model}",
-            "op_class": op_class,
-            "reprobed": result.reprobed,
-            "models_tried": [vars(a) for a in result.attempts],
-        },
-        status_code=503,
-    )
+        return _reply(result.response, stream, {
+            "x-mesh-routed-model": result.model_id or "",
+            "x-mesh-attempts": str(len(result.attempts)),
+        })
+    tries = [vars(a) for a in result.attempts]
+    first = "{model_id}: {status} {detail}".format(**tries[0]) if tries else "all rest"
+    return _error(400 if result.refused else 503,
+                  f"every model failed for {model}. First {first}", op_class=op_class,
+                  reprobed=result.reprobed, models_tried=tries)
 
 
 @app.get("/v1/models")
@@ -202,7 +269,7 @@ async def health():
     now = time.time()
     for alias, cfg in CFG["aliases"].items():
         pool = candidates_for(INDEX, CFG["provider"]["name"], cfg)
-        oc = cfg.get("op_class", "retain")
+        oc = cfg.get("op_class", DEFAULT_OP_CLASS)
         if any(ROUTER.eligible(m, oc) for m in pool):
             continue
         last_ok = max(
@@ -246,7 +313,7 @@ async def mesh_status():
     out: dict = {"aliases": {}, "breaker": INDEX.breaker_all(),
                  "quota": ROUTER.quota_all()}
     for alias, cfg in CFG["aliases"].items():
-        oc = cfg.get("op_class", "retain")
+        oc = cfg.get("op_class", DEFAULT_OP_CLASS)
         pool = candidates_for(INDEX, CFG["provider"]["name"], cfg)
         ranked, excluded = ROUTER.ranked_with_reasons(pool, oc)
         scores = {}

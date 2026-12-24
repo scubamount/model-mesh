@@ -81,14 +81,32 @@ EVOLVE_MESSAGES = [
     },
 ]
 
-PROMPTS = {"retain": RETAIN_MESSAGES, "consolidation": CONSOLIDATION_MESSAGES,
+CHAT_MESSAGES = [
+    {"role": "user", "content": "Reply with one short sentence: are you ready?"},
+]
+
+PROMPTS = {"chat": CHAT_MESSAGES,
+           "retain": RETAIN_MESSAGES, "consolidation": CONSOLIDATION_MESSAGES,
            "reflect": REFLECT_MESSAGES, "evolve": EVOLVE_MESSAGES}
+
+# The lane of an alias that names none.
+DEFAULT_OP_CLASS = "chat"
+
+# The lanes of one tool. Their requests all have the same form, so a model that
+# refuses one (400, 413, 422) refuses the next one too. In a chat every request
+# has its own form, and a refusal says nothing about the next.
+FIXED_FORM_OPS = ("retain", "consolidation", "reflect", "evolve")
+
+# The two lanes whose answer must be JSON even when the request names no
+# schema. Every other lane is plain text: chat, a raw model id ("generic"), or
+# an op_class of your own.
+_JSON_ANSWER_OPS = ("retain", "consolidation")
 
 # The length of a usual request in characters. Fixed numbers: if they followed the
 # real requests, the choice of a model would change its own test.
 # A chat has no usual length, so its question stays short.
-PAD_CHARS = {"retain": 13000, "consolidation": 33000, "reflect": 32000,
-             "evolve": 400}
+PAD_CHARS = {"chat": 0, "retain": 13000, "consolidation": 33000,
+             "reflect": 32000, "evolve": 400}
 
 # Lanes that are filled up with JSON and not with sentences.
 _JSON_OPS = {"consolidation"}
@@ -143,7 +161,7 @@ def _json_filler(chars: int) -> str:
 
 def probe_messages(op_class: str) -> list[dict]:
     """The test question of a lane, filled up to its usual length."""
-    base = PROMPTS.get(op_class, PROMPTS["retain"])
+    base = PROMPTS.get(op_class, PROMPTS["chat"])
     messages = [dict(m) for m in base]
     pad = PAD_CHARS.get(op_class, 0)
     if pad:
@@ -251,7 +269,7 @@ def check_fidelity(response: dict, op_class: str,
             return True, "ok"
         return False, "empty content (reasoning-only or no output)"
 
-    if op_class in ("reflect", "evolve") and caller_schema(request_body) is None:
+    if op_class not in _JSON_ANSWER_OPS and caller_schema(request_body) is None:
         return True, "ok"
 
     try:

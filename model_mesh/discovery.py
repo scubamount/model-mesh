@@ -13,7 +13,7 @@ import urllib.request
 from typing import Optional
 
 from .index import SCORE_WINDOW_S, Index
-from .opclass import probe_messages
+from .opclass import DEFAULT_OP_CLASS, probe_messages
 from .quality import tier as quality_tier
 from .router import Router
 
@@ -104,7 +104,7 @@ def discover(
         op_classes_needed: dict[str, list[str]] = {}
         dormant_skipped: list[str] = []
         for alias, cfg in aliases.items():
-            oc = cfg.get("op_class", "retain")
+            oc = cfg.get("op_class", DEFAULT_OP_CLASS)
             pool = candidates_for(index, provider, cfg)
             if probe_top_n is not None:
                 pool = sorted(
@@ -126,7 +126,7 @@ def discover(
                 if oc not in op_classes_needed[mid]:
                     op_classes_needed[mid].append(oc)
         for mid in dormant_skipped:
-            log(f"[mesh-discover] DORMANT {mid} (no success in window — skipping probe)")
+            log(f"[mesh-discover] DORMANT {mid} (no success in the last days, not probed)")
 
         budget = max_probes if max_probes is not None else len(op_classes_needed)
         # The oldest evidence first. In the order of names, the limit would always

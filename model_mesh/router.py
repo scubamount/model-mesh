@@ -27,12 +27,11 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .index import FIDELITY_FAIL_STATUS, Index, OK
-from .opclass import check_fidelity, parse_content
+from .opclass import FIXED_FORM_OPS, check_fidelity, parse_content
 from .quality import rank_key
 
 logger = logging.getLogger("model_mesh.router")
 
-TRANSIENT_CODES = {429, 500, 502, 503, 504}
 AUTH_CODES = {401, 403}
 GONE_CODES = {404, 410}
 REJECT_CODES = {400, 413, 422}
@@ -175,6 +174,8 @@ class RouteResult:
     attempts: list[Attempt] = field(default_factory=list)
     reprobed: bool = False
     swept: bool = False
+    # Every model asked refused a free-form request: the request is at fault.
+    refused: bool = False
     # The models left out for this request, and why.
     excluded: dict[str, str] = field(default_factory=dict)
 
@@ -565,7 +566,7 @@ class Router:
             self.index.mark_gone(model_id, status)
             self.index.record(model_id, op_class, source, status, ms, payload_chars,
                               request_id=request_id)
-            return None, Attempt(model_id, status, ms, "gone: EOL'd at request time")
+            return None, Attempt(model_id, status, ms, "the provider does not serve this model")
         if status_code in AUTH_CODES:
             self.index.breaker_set(
                 model_id, state="auth", consec_fails=0,
@@ -576,8 +577,11 @@ class Router:
                               request_id=request_id)
             return None, Attempt(model_id, status, ms, "auth: check API key")
         if status_code in REJECT_CODES:
-            self.index.record(model_id, op_class, source, status, ms, payload_chars,
-                              request_id=request_id)
+            # A refused chat leaves no record. A refused test question does, since every
+            # one is alike.
+            if source == "probe" or op_class in FIXED_FORM_OPS:
+                self.index.record(model_id, op_class, source, status, ms,
+                                  payload_chars, request_id=request_id)
             detail = str(payload.get("error", payload.get("detail", "")))[:200]
             logger.warning(
                 "reject model=%s op_class=%s status=%s payload_chars=%d detail=%s",
@@ -590,9 +594,8 @@ class Router:
             detail = str(payload.get("error", ""))[:200]
             logger.error(
                 "local-fault model=%s op_class=%s ms=%.0f detail=%s "
-                "(NOT recorded against the model; this host could not reach "
-                "the provider — check this host's DNS/routes, then restart the "
-                "daemon)",
+                "(not counted against the model: this computer could not reach "
+                "the provider)",
                 model_id, op_class, ms, detail or "(empty)",
             )
             return None, Attempt(model_id, status, ms, detail)
@@ -723,6 +726,13 @@ class Router:
                     True, model_id, payload,
                 )
                 return result
+
+        # Asking more models would only use up the quota.
+        result.refused = (
+            op_class not in FIXED_FORM_OPS and bool(result.attempts)
+            and all(a.status in REJECT_STATUS_NAMES for a in result.attempts))
+        if result.refused:
+            return result
 
         if probe_messages:
             # The evidence may be old, so ask now. Also models that rest: a new key shows

@@ -35,6 +35,8 @@ _NON_TEXT = [
     # one narrow field. `palmyra-med`, since `-med` is also in `mistral-medium`
     "bio", "protein", "esm", "dna", "chem", "molmim", "diffdock", "alphafold",
     "palmyra-med", "palmyra-fin", "weather", "earth",
+    # finds names in a text, continues code
+    "gliner", "starcoder",
 ]
 
 DEFAULTS: dict = {
@@ -92,6 +94,12 @@ DEFAULTS: dict = {
         "probe_top_n": 6,       # models per alias and round
     },
     "aliases": {
+        # Any chat. The answer is plain text.
+        "auto/chat": {
+            "op_class": "chat",
+            "include": [],
+            "exclude": _NON_TEXT,
+        },
         # For the memory tool Hindsight. Each lane has its own evidence: a model
         # can be good at one and bad at another.
         "auto/retain": {
@@ -136,6 +144,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         with path.open() as f:
             user = yaml.safe_load(f) or {}
         cfg = _deep_merge(cfg, user)
+        # An alias set to null in the file is switched off.
+        cfg["aliases"] = {k: v for k, v in cfg["aliases"].items() if v is not None}
     return cfg
 
 

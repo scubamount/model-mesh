@@ -20,8 +20,8 @@ OK_BODY = {
     "model": "m1",
 }
 
-PROSE_BODY = {
-    "choices": [{"message": {"content": "Sure! Here is a thought about that."}}],
+EMPTY_BODY = {
+    "choices": [{"message": {"content": None, "reasoning_content": "Hmm."}}],
     "model": "bad1",
 }
 
@@ -39,7 +39,7 @@ def client(tmp_path, monkeypatch):
         if body.get("model") == "m1":
             return 200, OK_BODY
         if body.get("model") == "bad1":
-            return 200, PROSE_BODY
+            return 200, EMPTY_BODY
         return 404, {"error": "not found"}
 
     router = Router(idx, "http://up/v1", "k", RouterConfig(), transport=transport)
@@ -164,13 +164,11 @@ def test_v1_models_lists_aliases_and_upstream(client):
 
 
 def test_raw_path_rejects_fidelity_fail_body(client):
-    """Raw ids must not serve fidelity-fail payloads.
+    """A raw model id must not serve an answer that failed its check.
 
-    Observed live 2026-09-05: 4x gpt-oss-20b `generic` fidelity-fails served
-    200 after 11-30s burns. dial() records the fail but still returns the
-    payload; the raw path gated on `payload is not None` only, while
-    route()._dial gates on `att.status == OK`. Same predicate or the raw
-    path accepts prose the cascade refuses.
+    dial() records the failure but still returns the payload, so the raw path
+    has to look at the attempt too, like route()._dial does. Here the model
+    says nothing at all, which no lane accepts.
     """
     c, _ = client
     r = c.post("/v1/chat/completions", json={

@@ -6,7 +6,7 @@ a round renews it. The results are recorded like those of any other request.
 
 import logging
 
-from .opclass import probe_messages
+from .opclass import DEFAULT_OP_CLASS, probe_messages
 
 log = logging.getLogger("model_mesh.scorer")
 
@@ -17,7 +17,7 @@ def run_score_pass(cfg: dict, router, candidates_for, top_n: int = 6) -> dict:
     provider = (cfg.get("provider") or {}).get("name", "nim")
     out: dict = {}
     for alias, acfg in (cfg.get("aliases") or {}).items():
-        op_class = acfg.get("op_class", "retain")
+        op_class = acfg.get("op_class", DEFAULT_OP_CLASS)
         try:
             candidates = candidates_for(None, provider, acfg, alias)[:top_n]
         except Exception as e:
