@@ -148,14 +148,14 @@ def test_retain_rejects_consolidation_envelope():
 def test_reflect_accepts_prose():
     """The load-bearing case. If this goes red, reflect loses its pool again."""
     ok, why = check_fidelity(
-        resp("The daemon listens on 9177 and pins its embedder to the GPU."),
+        resp("The library opens at nine and its reading room is upstairs."),
         "reflect")
     assert ok, why
 
 
 def test_reflect_accepts_markdown():
     ok, why = check_fidelity(
-        resp("## Memory stack\n\n- daemon: `:9177`\n- embedder: GPU\n"),
+        resp("## The library\n\n- opens: nine\n- reading room: upstairs\n"),
         "reflect")
     assert ok, why
 

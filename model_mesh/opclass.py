@@ -18,7 +18,7 @@ RETAIN_MESSAGES = [
             'object of the form {"facts": ["fact1", "fact2"]}. No prose, no markdown.'
         ),
     },
-    {"role": "user", "content": "The user dives in Monterey Bay and prefers a 7mm wetsuit."},
+    {"role": "user", "content": "The library opens at nine and its reading room is upstairs."},
 ]
 
 # The same form as the real requests. Otherwise a model could pass here and fail there.
@@ -37,7 +37,7 @@ CONSOLIDATION_MESSAGES = [
     {
         "role": "user",
         "content": json.dumps(
-            {"facts": [{"text": "The user logged a 30m dive.",
+            {"facts": [{"text": "The user moved the meeting to Tuesday.",
                         "context": "conversation between agent and user"}],
              "observations": []}
         ),
@@ -55,9 +55,9 @@ REFLECT_MESSAGES = [
     {
         "role": "user",
         "content": (
-            "Memories: the operator runs a local memory daemon on port 9177; "
-            "its embedder is pinned to the GPU.\n"
-            "Question: summarize how the operator's memory stack is wired."
+            "Memories: the library opens at nine; its reading room is upstairs; "
+            "the user works in the mornings.\n"
+            "Question: when and where can the user read?"
         ),
     },
 ]
@@ -75,8 +75,8 @@ EVOLVE_MESSAGES = [
     {
         "role": "user",
         "content": (
-            "Skill: verify a daemon is healthy before routing traffic to it.\n"
-            "Task: the daemon just restarted — what do you do?"
+            "Skill: check that a server works before you send it requests.\n"
+            "Task: the server has just started again. What do you do?"
         ),
     },
 ]
@@ -94,16 +94,16 @@ PAD_CHARS = {"retain": 13000, "consolidation": 33000, "reflect": 32000,
 _JSON_OPS = {"consolidation"}
 
 _PROSE_FILLER = (
-    "The operator debugged the memory daemon; the embedder runs on the GPU and "
-    "the proxy routes the retain alias to whichever model currently wins. ",
-    "A prior consolidation pass merged two observations about the same dive "
-    "site, so the newer record supersedes the older one. ",
-    "The nightly discovery job syncs the catalog and marks anything absent as "
-    "end-of-life, which is why the retired pool only ever shrinks. ",
+    "The library opens at nine now, so that people who work in the town can "
+    "bring back their books before the first train leaves. ",
+    "The reading room upstairs has twelve tables, and the two next to the "
+    "window are always the first ones to fill up. ",
+    "Every Tuesday the staff counts the books that came back, repairs the ones "
+    "with loose pages and puts the others on the shelf. ",
 )
 
 _JSON_FACT = {
-    "text": "The operator noted a preference worth carrying forward.",
+    "text": "The user prefers a table next to the window.",
     "context": "conversation between agent and user",
 }
 
