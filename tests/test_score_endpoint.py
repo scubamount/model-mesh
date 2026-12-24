@@ -77,5 +77,14 @@ def test_timer_and_endpoint_share_one_body():
     assert "_score_once" in inspect.getsource(A.mesh_score)
     assert "_score_once" in inspect.getsource(A._scoring_loop)
     assert "run_score_pass" in inspect.getsource(A._score_once)
-    import model_mesh.app as A2
-    assert A2.app.router.lifespan_context.__name__ == "_lifespan"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_app_starts_the_timer_only_when_it_is_enabled(client, monkeypatch, enabled):
+    """Asked of the running app: the name of its lifespan function depends on
+    the FastAPI version."""
+    import model_mesh.app as A
+    from fastapi.testclient import TestClient
+    monkeypatch.setitem(A.CFG, "scoring", {"enabled": enabled, "startup_delay_s": 60})
+    with TestClient(app):
+        assert (A.app.state.scoring_task is not None) is enabled
