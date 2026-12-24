@@ -1,24 +1,7 @@
-"""Probe economy: probe what we would route to, stop probing the dead.
+"""Which models a discovery pass tests: the largest ones, and none that never answers.
 
-Probing is not free — every probe is a real request against a shared free NIM
-endpoint, and the budget it burns is the budget a newly-released model needs.
-Two rules follow from what probing is FOR (detecting overload and disappearance,
-the only two things that change unpredictably):
-
-  - a model the cascade would never dial has health worth knowing nothing about
-  - a model with zero successes across its attempts inside the dormancy window
-    is skipped, whatever the catalog still claims
-
-The skip is keyed to the WINDOW, never to "has ever been dormant": gating on a
-dormant-flag made a once-dormant model unprobed FOREVER (audit 2026-08-24) —
-the flag only clears via a success, only a probe produces one, and the probe
-was the thing being skipped. Keyed to the window, the documented weekly
-recheck emerges for free and a single success clears dormancy outright.
-
-These were `check()`-decorated functions with their own main() that NOTHING
-invoked — pytest collected zero of them, so every guarantee below was
-decoration while the suite stayed green (audit 2026-08-24). They are plain
-pytest tests now.
+Each test is a request with the user's key. A model without a success is left alone for
+a week. Then it gets one test again.
 """
 
 from __future__ import annotations
@@ -33,8 +16,7 @@ from model_mesh.router import Router
 
 
 class FakeRouter:
-    """Records what was probed. A passing verdict writes the sample a real
-    router would — otherwise nothing ever marks a recheck as consumed."""
+    """Notes what was tested. A pass writes a record, like the real router."""
 
     def __init__(self, index: Index, verdict=("pass", "")):
         self.index = index
@@ -81,7 +63,7 @@ def _run(idx, router, **kw):
 
 
 def _seed_sample(idx, mid, status, age_s):
-    """Insert one aged sample the way the daemon would have written it."""
+    """One record of this age."""
     with idx._lock:
         idx._conn.execute(
             "INSERT INTO samples (model_id, ts, op_class, source, latency_ms,"
@@ -98,7 +80,6 @@ def test_probe_top_n_probes_only_the_best_few(index):
 
 
 def test_the_few_probed_are_the_strongest_not_the_alphabetical_first(index):
-    # Alphabetical ordering is what starved openai/* of probes for weeks.
     router = FakeRouter(index)
     _run(index, router, probe_top_n=3)
     probed = {m for m, _ in router.probed}
@@ -113,9 +94,7 @@ def test_probe_top_n_none_keeps_probing_everything(index):
 
 
 def test_zero_successes_inside_the_window_is_skipped(index):
-    # Failed two days ago, never succeeded: the catalog listing is not
-    # evidence the model serves. Probing it again today is exactly the burn
-    # the dormancy gate exists to stop.
+    """Being listed does not mean that it works."""
     mid = "openai/gpt-oss-120b"
     _seed_sample(index, mid, "http-404", 2 * 86400)
     router = FakeRouter(index)
@@ -124,30 +103,21 @@ def test_zero_successes_inside_the_window_is_skipped(index):
 
 
 def test_once_dormant_lane_is_rechecked_after_the_window_exactly_once(index):
-    """The audit 2026-08-24 ratchet. A model whose last attempt aged out of
-    the window MUST earn one recheck probe; that probe writes a sample, which
-    suppresses the next window. Under the dormant-flag gate this model was
-    never probed again — silently contradicting DORMANT_AFTER_S's contract."""
+    """That test writes a record, and the next week starts."""
     mid = "openai/gpt-oss-120b"
     _seed_sample(index, mid, "http-404", DORMANT_AFTER_S + 3600)
 
     router = FakeRouter(index)
     _run(index, router, probe_top_n=None)
-    assert mid in {m for m, _ in router.probed}, (
-        f"once-dormant model was never re-probed — one-way door: {router.probed}"
-    )
+    assert mid in {m for m, _ in router.probed}
 
-    # The recheck wrote a sample; the next pass must not re-probe it again.
     router2 = FakeRouter(index)
     _run(index, router2, probe_top_n=None)
     assert mid not in {m for m, _ in router2.probed}, router2.probed
 
 
 def test_one_success_inside_the_window_rebutts_dormancy(index):
-    # Failure five days ago, success four days ago: the model came back, so
-    # the failures do not make it dormant. Stale enough to NEED a probe
-    # (outside the scoring window) yet inside the dormancy window WITH a
-    # success — precisely the state that must stay probed.
+    """It failed, then it answered. That is too long ago for the order, so it is tested."""
     mid = "openai/gpt-oss-120b"
     _seed_sample(index, mid, "http-500", 5 * 86400)
     _seed_sample(index, mid, OK, 4 * 86400)
@@ -174,8 +144,5 @@ def test_a_never_sampled_model_is_unknown_not_dormant(index):
 
 
 def test_scoring_window_and_dormancy_window_leave_a_probeable_gap():
-    """The staleness gate skips anything fresher than SCORE_WINDOW_S; the
-    dormancy gate skips anything tried within DORMANT_AFTER_S without success.
-    If the scoring window reached past the dormancy window, a failed model
-    would be 'fresh enough' forever and never rechecked."""
+    """Otherwise a failed model would always be either too fresh or too long without a success."""
     assert SCORE_WINDOW_S < DORMANT_AFTER_S

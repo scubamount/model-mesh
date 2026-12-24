@@ -1,12 +1,7 @@
-"""Per-model 429 quota cooldown ladder — a SEPARATE timer from the breaker.
-
-Adopted from CLIProxyAPI (sdk/cliproxy/auth/conductor_refresh.go constants,
-conductor_cooldown.go nextQuotaCooldown / quotaCooldownAfterFailure).
-
-RED arm (pre-ladder behavior): a 429 counted toward breaker_threshold, so
-three throttles opened the FAILURE breaker on a model that was only
-rate-limited, and there was no per-model memory of the throttle at all.
+"""The rest of one model after a 429. It has its own clock, and the breaker does not count
+it.
 """
+
 import time
 
 import pytest
@@ -23,8 +18,7 @@ def _mk(tmp_path, transport, **cfg_over):
     for m in ("m-a", "m-b"):
         index.ensure_model(m)
     cfg_over.setdefault("request_timeout_s_by_op_class", {})
-    # Provider pause is a different mechanism; zero it so these tests see
-    # only the per-model ladder.
+    # No pause for all models, so that only this rest shows.
     cfg_over.setdefault("provider_pause_default_s", 0.0)
     cfg_over.setdefault("provider_pause_max_s", 0.0)
     r = Router(index, "http://up", "k", cfg=RouterConfig(**cfg_over),
@@ -125,8 +119,7 @@ def test_success_resets_ladder(tmp_path):
 
 
 def test_ladder_and_breaker_are_independent_timers(tmp_path):
-    """A 5xx run opens the breaker; a 429 arms only the quota timer. Clearing
-    one must not touch the other."""
+    """What starts or ends one leaves the other alone."""
     seq = [(503, {})] * 3 + [(429, {})]
     index, r = _mk(tmp_path, lambda *a: seq.pop(0), breaker_cooldown_s=0.01)
     for _ in range(3):
@@ -148,6 +141,7 @@ def test_quota_all_snapshot(tmp_path):
 
 
 def test_defaults_match_cliproxyapi():
+    """NOTICE names the project that these numbers come from."""
     cfg = RouterConfig()
     assert (cfg.quota_backoff_base_s, cfg.quota_backoff_max_s,
             cfg.quota_cooldown_floor_s) == (1.0, 1800.0, 10.0)

@@ -1,11 +1,5 @@
-"""Scheduled lane scoring (2026-09, the auto/evolve starvation recurrence).
+"""A scoring round tests the models of every alias, and no failure ends it."""
 
-Eligibility floors and availability buckets only rank what has been measured,
-and measurement evidence EXPIRES. Thin lanes starved while serving; this pass
-drives the existing probe arm so every lane carries fresh evidence. The pass
-must never take the serving path down: one bad probe cannot end a lane, one
-bad lane cannot end a pass.
-"""
 import logging
 
 import pytest
@@ -48,7 +42,7 @@ def test_pass_survives_one_probe_raising():
             return super().probe_verdict(mid, op_class, messages, timeout)
     r = Boom()
     out = run_score_pass(CFG, r, candidates_for=candidates_for, top_n=6)
-    assert out["auto/x0"]["m0-3"] == "error"       # lane continues, no raise
+    assert out["auto/x0"]["m0-3"] == "error"       # the next ones still get their turn
     assert out["auto/x1"]["m1-4"] == "pass"
 
 

@@ -1,10 +1,5 @@
-"""App-level HTTP contract tests (TestClient).
-
-The API surface was documented in the README and asserted by no test — the
-router/index layers below were covered, but nothing pinned what a client
-actually sees: status codes, error-body shapes, x-mesh headers. These tests
-exercise the app through FastAPI's TestClient with a stubbed transport, so they
-run offline and fast.
+"""What a client sees: status codes, error bodies and headers. A function stands in for the
+provider.
 """
 
 from __future__ import annotations
@@ -28,7 +23,7 @@ EMPTY_BODY = {
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    """The app with its INDEX/ROUTER replaced by offline fakes."""
+    """The app with an index and a router of its own."""
     import model_mesh.app as A
 
     idx = Index(tmp_path / "http.db")
@@ -45,7 +40,7 @@ def client(tmp_path, monkeypatch):
     router = Router(idx, "http://up/v1", "k", RouterConfig(), transport=transport)
     monkeypatch.setattr(A, "INDEX", idx)
     monkeypatch.setattr(A, "ROUTER", router)
-    # /health must not depend on the real network in tests.
+    # /health asks for the provider's list.
     monkeypatch.setattr(A, "fetch_catalog", lambda *a, **k: {"data": []})
     from fastapi.testclient import TestClient
 
@@ -65,25 +60,22 @@ def test_chat_success_carries_mesh_headers(client):
 
 
 def test_unknown_alias_is_honest_503_with_evidence(client):
-    """A bogus alias 503s upstream; the response body must carry per-attempt
-    evidence, never an empty error. And it must leave NO phantom state."""
+    """The name leaves no trace."""
     c, idx = client
     r = c.post("/v1/chat/completions", json={
         "model": "auto/nonexistent", "messages": [],
     })
     assert r.status_code == 502 or r.status_code == 503
-    assert idx.breaker_all() == {}, "phantom breaker for invented id"
+    assert idx.breaker_all() == {}
     with idx._lock:
         n = idx._conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
     assert n == 0
 
 
 def test_health_deep_503_when_alias_cannot_serve(client):
-    """Deep health: every candidate ineligible AND no recent ok anywhere in
-    the pool => the mesh actually cannot serve => 503. This is THE property
-    that makes /health able to fail — the predecessor's could not."""
+    """No model is allowed, and none has answered lately."""
     c, idx = client
-    # Make m1 measurably failing: below success floor at floor-sample count.
+    # Enough failures for the success rule.
     for _ in range(4):
         idx.record("m1", "retain", "request", "http-500", 1000.0)
     r = c.get("/health")
@@ -92,15 +84,11 @@ def test_health_deep_503_when_alias_cannot_serve(client):
 
 
 def test_health_idle_alias_is_degraded_not_503(client):
-    """No traffic at all in the serve window ≠ cannot serve. A low-traffic
-    alias (evolve fires hours apart) has no in-window samples most of the
-    day; absence of traffic is not evidence of failure. Must be degraded
-    (200), never 503 — observed 2026-08-30: auto/evolve 503'd /health at
-    16:30 off samples whose newest was 00:00 (idle 16h, not failing 16h)."""
+    """Without requests there is no fresh evidence. That is no failure."""
     import time as _t
 
     c, idx = client
-    # Old evidence only: failing samples well outside the serve window.
+    # The failures are hours old.
     with idx._lock:
         for i in range(4):
             idx._conn.execute(
@@ -118,13 +106,9 @@ def test_health_idle_alias_is_degraded_not_503(client):
 
 
 def test_health_degraded_when_sweep_backstop_serving(client):
-    """Floors admit nobody, but the pool produced a recent ok (sweep arm):
-    the mesh IS serving, so /health must be 200/degraded, not 503. Whole-pool
-    overload is NIM's steady state — observed 2026-08-30: /health 503 on all
-    aliases while contract-valid retains returned 200 in the same minute."""
+    """No model is allowed, but one has just answered in the last round of a request."""
     c, idx = client
-    # Recent ok first, then enough failures to fail the success floor
-    # (newest-N scoring: 1 ok + 19 fails = 5% < 50% floor => ineligible).
+    # 1 of 20 is too little for the success rule.
     idx.record("m1", "retain", "request", "ok", 900.0)
     for _ in range(19):
         idx.record("m1", "retain", "request", "http-429", 500.0)
@@ -143,16 +127,13 @@ def test_health_ok_with_a_serving_model(client):
 
 
 def test_mesh_status_exposes_rank_inputs(client):
-    """/mesh/status must be self-explanatory: ranking + the inputs behind it.
-    Added after the blended-score era where consumers saw order but never why."""
+    """The page shows the order and what it is made from."""
     c, _ = client
     body = c.get("/mesh/status").json()
     retain = body["aliases"]["auto/retain"]
     assert "ranking_all" in retain and "rank_inputs" in retain
     assert "scores" in retain and "timeouts" in retain
-    assert set(retain["ranking_all"]) == set(retain["rank_inputs"]), (
-        "every ranked model must have its bucket/tier reported"
-    )
+    assert set(retain["ranking_all"]) == set(retain["rank_inputs"])
 
 
 def test_v1_models_lists_aliases_and_upstream(client):
@@ -164,12 +145,7 @@ def test_v1_models_lists_aliases_and_upstream(client):
 
 
 def test_raw_path_rejects_fidelity_fail_body(client):
-    """A raw model id must not serve an answer that failed its check.
-
-    dial() records the failure but still returns the payload, so the raw path
-    has to look at the attempt too, like route()._dial does. Here the model
-    says nothing at all, which no lane accepts.
-    """
+    """`dial` returns the body of a wrong answer too, so the app has to look at the status."""
     c, _ = client
     r = c.post("/v1/chat/completions", json={
         "model": "bad1", "messages": [{"role": "user", "content": "hi"}],

@@ -1,11 +1,4 @@
-"""Config keys must be load-bearing, and state must move as one unit.
-
-`listen` shipped in DEFAULTS while the launchd plist passed --host/--port to
-uvicorn on the command line. Config and reality were two sources of truth:
-editing config.yaml moved nothing, and the key read as supported (audit
-2026-08-25). A knob nobody reads is worse than no knob — it documents a
-capability that does not exist.
-"""
+"""The installer and the settings: one place for the address, one folder for the state."""
 
 from __future__ import annotations
 
@@ -26,7 +19,7 @@ INSTALLER = REPO / "scripts" / "install-launchd.sh"
 
 
 def test_listen_is_read_by_the_entrypoint():
-    """The serving address must come from config, not from plist arguments."""
+    """The address comes from the settings and not from the command line."""
     src = (REPO / "model_mesh" / "app.py").read_text()
     tree = ast.parse(src)
     main = next(
@@ -34,40 +27,25 @@ def test_listen_is_read_by_the_entrypoint():
          if isinstance(n, ast.FunctionDef) and n.name == "main"),
         None,
     )
-    assert main is not None, (
-        "app.main() is gone. It is the entrypoint the launchd plist calls; "
-        "without it the plist must hardcode host/port again and `listen` dies."
-    )
+    assert main is not None
     body = ast.unparse(main)
-    assert "listen" in body, "main() no longer reads CFG['listen']"
-    assert "uvicorn.run" in body, "main() no longer starts the server"
+    assert "listen" in body
+    assert "uvicorn.run" in body
 
 
 def test_installer_does_not_hardcode_the_listen_address():
-    """The plist must not pass --host/--port: that is what orphaned `listen`."""
+    """With --host or --port in the plist, `listen` in config.yaml would have no effect."""
     text = INSTALLER.read_text()
     for flag in ("--host", "--port"):
-        assert flag not in text, (
-            f"installer passes {flag} to the server again — the listen address "
-            f"is config's job, or config.yaml silently stops working"
-        )
+        assert flag not in text
 
 
 def test_installer_adopts_an_existing_install():
-    """Reinstall must reuse the machine's existing label prefix and state dir.
-
-    Forcing the default prefix would load a SECOND daemon against the same port
-    while the first kept running, and strand the old mesh.db — learned state
-    (sample history, breaker states, EOL marks) that nothing regenerates.
-    """
+    """With other names, a second server would start on the same port, and the results of the
+    first one would stay behind."""
     text = INSTALLER.read_text()
-    assert "ADOPTED_PREFIX" in text and "ADOPTED_HOME" in text, (
-        "installer lost its adoption arm; a reinstall would fork the install"
-    )
-    assert "*.model-mesh.plist" in text, (
-        "adoption must DISCOVER the existing agent from the filesystem rather "
-        "than matching a hardcoded label list"
-    )
+    assert "ADOPTED_PREFIX" in text and "ADOPTED_HOME" in text
+    assert "*.model-mesh.plist" in text
 
 
 def test_installer_escapes_the_folders_in_the_plists():
@@ -84,19 +62,14 @@ def test_installer_escapes_the_folders_in_the_plists():
 
 @pytest.mark.parametrize("key", ["db_path"])
 def test_state_paths_live_under_the_state_dir(key):
-    """db, config and key-fallback must derive from one root, so MESH_HOME
-    cannot relocate half an install."""
+    """MESH_HOME moves everything or nothing."""
     from model_mesh.config import STATE_DIR
 
-    assert str(DEFAULTS[key]).startswith(str(STATE_DIR)), (
-        f"{key} escaped the state dir; MESH_HOME would move config but leave "
-        f"{key} behind"
-    )
+    assert str(DEFAULTS[key]).startswith(str(STATE_DIR))
 
 
 def test_mesh_home_relocates_every_state_path():
-    """Behavioral check, in a child process: the module reads MESH_HOME at
-    import time, so this cannot be proven by re-importing in-process."""
+    """In a process of its own, because the variable is read at the import."""
     code = (
         "from model_mesh.config import STATE_DIR, CONFIG_PATH, "
         "KEY_FALLBACK_FILE, DEFAULTS;"
@@ -110,9 +83,7 @@ def test_mesh_home_relocates_every_state_path():
     ).stdout.split()
     assert len(out) == 4
     for path in out:
-        assert path.startswith("/tmp/mesh-relocation-probe"), (
-            f"{path} ignored MESH_HOME — state would split across two dirs"
-        )
+        assert path.startswith("/tmp/mesh-relocation-probe")
 
 
 def test_a_new_start_ends_the_rests_for_the_last_key(tmp_path):
@@ -131,9 +102,7 @@ def test_a_new_start_ends_the_rests_for_the_last_key(tmp_path):
 
 
 def test_discovery_job_survives_boot_ordering():
-    """RunAtLoad fires the discovery curl at login, usually before the daemon
-    listens. Without a connect-refused retry it exits 7 and the pass is lost
-    until the next interval (observed after the 2026-10-27 reboot)."""
+    """At login the job usually starts before the server listens, so it has to try again."""
     text = INSTALLER.read_text()
     job = text[text.index("$LABEL_DISCOVER.plist\" <<EOF"):]
     job = job[:job.index("\nEOF")]

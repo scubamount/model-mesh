@@ -1,9 +1,5 @@
-"""/mesh/score endpoint + the timer's single code path (Task 6).
+"""POST /mesh/score and the timer do the same."""
 
-Endpoint tests follow tests/test_http_contract.py's isolation style: offline
-transport, TestClient against the real app. The timer and the endpoint MUST
-run the same function — a test pinning the endpoint pins the timer's body.
-"""
 from __future__ import annotations
 
 import pytest
@@ -34,8 +30,7 @@ def client(tmp_path, monkeypatch):
 
 
 def test_score_endpoint_disabled_by_default(client, monkeypatch):
-    """Ships off (forensics 2026-09-14); an explicit call must say so loudly
-    rather than silently doing nothing."""
+    """It says so, and does not just do nothing."""
     import model_mesh.app as A
     monkeypatch.setitem(A.CFG.setdefault("scoring", {}), "enabled", False)
     c, _ = client
@@ -58,8 +53,7 @@ def test_score_endpoint_enabled_returns_verdicts(client, monkeypatch):
 
 
 def test_score_audit_record_shape():
-    """The scheduled pass is invisible in logs at launchd log levels, so the
-    JSONL audit record is the durable 'did it run' answer. Pin its shape."""
+    """The audit file says that a round ran and what it found."""
     import model_mesh.app as A
     rec = A._score_audit({"auto/retain": {"m1": "pass", "m2": "busy"}}, 12.34)
     assert rec["duration_s"] == 12.3
@@ -69,8 +63,6 @@ def test_score_audit_record_shape():
 
 
 def test_timer_and_endpoint_share_one_body():
-    """The endpoint and the startup loop must run the SAME body, and that body
-    must be the scorer; two copies drift, and the drift is silent."""
     import inspect
 
     import model_mesh.app as A
@@ -81,8 +73,8 @@ def test_timer_and_endpoint_share_one_body():
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_the_app_starts_the_timer_only_when_it_is_enabled(client, monkeypatch, enabled):
-    """Asked of the running app: the name of its lifespan function depends on
-    the FastAPI version."""
+    """Asked of the running app: the name of its lifespan function depends on the FastAPI
+    version."""
     import model_mesh.app as A
     from fastapi.testclient import TestClient
     monkeypatch.setitem(A.CFG, "scoring", {"enabled": enabled, "startup_delay_s": 60})

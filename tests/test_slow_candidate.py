@@ -1,4 +1,4 @@
-"""Issue 1: a model that is listed and looks healthy, but hangs.
+"""A model that is listed and looks healthy, but hangs (issue 1).
 
 A hang costs the caller the whole time limit of one try. These tests count the
 seconds each caller waits, with the shipped limits and a clock that jumps.
@@ -106,9 +106,9 @@ def test_a_quick_failure_still_takes_three_in_a_row(tmp_path, clock):
 
 
 def test_limit_three_hanging_models_use_up_one_request(tmp_path, clock):
-    """What stays of the issue, and what the README says about it: inside one
-    request each model that hangs costs 90 of the 280 seconds. After three of
-    them the request ends, and the model that would answer is not asked."""
+    """A limit that the README names: inside one request each model that hangs costs
+    90 of the 280 seconds. After three of them the request ends, and the model that
+    would answer is not asked."""
     hanging = [f"vendor/hangs-{n}-120b" for n in range(3)]
     models = [*hanging, SMALL]
     router = _router(tmp_path, clock, lambda m, i: m in hanging, models=models)
