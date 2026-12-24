@@ -1,10 +1,8 @@
-"""model-mesh: op-class probe prompts + fidelity gates.
+"""The lanes: one for each kind of work.
 
-Inherited from nim-proxy's auto_ranker (the load-bearing logic that survives
-the rewrite). Probes must be REPRESENTATIVE: a ~50-char probe measures queue
-latency, not throughput — measured 2026-08-03, gpt-oss-20b did a toy prompt in
-~2s but 27.9s on a real 14k-char retain chunk, which inverted the ranking and
-starved hindsight retain into 300s timeouts.
+A lane (`op_class`) has a test question and a rule for what counts as an answer.
+The test question must look like the real work, in its form and its length. A short
+one only measures how long the queue is.
 """
 
 from __future__ import annotations
@@ -23,15 +21,11 @@ RETAIN_MESSAGES = [
     {"role": "user", "content": "The user dives in Monterey Bay and prefers a 7mm wetsuit."},
 ]
 
+# The same form as the real requests. Otherwise a model could pass here and fail there.
 CONSOLIDATION_MESSAGES = [
     {
         "role": "system",
         "content": (
-            # This MUST stay the shape hindsight really asks for. It used to
-            # request {"observation_id","facts"}, which no consolidation caller
-            # ever sends, so probes measured compliance with a contract that
-            # existed nowhere else and passed while every real request failed
-            # (see check_fidelity). Probe and request are one contract.
             "You are a memory consolidation system. Synthesize the new facts "
             "into observations, merging with existing observations when "
             "appropriate. Respond with ONLY a JSON object of the form "
@@ -54,12 +48,6 @@ REFLECT_MESSAGES = [
     {
         "role": "system",
         "content": (
-            # Reflect is PROSE, not JSON. Hindsight's reflect agent asks for a
-            # grounded natural-language synthesis over recalled facts (and
-            # tool-calls its way there); it never asks for a facts envelope.
-            # Scoring it against the retain contract rejected every correct
-            # answer as "content is not valid JSON (markdown/prose leak)" —
-            # see check_fidelity.
             "You answer questions from the supplied memories. Reply in plain "
             "prose, grounded in what you were given. No JSON required."
         ),
@@ -96,49 +84,13 @@ EVOLVE_MESSAGES = [
 PROMPTS = {"retain": RETAIN_MESSAGES, "consolidation": CONSOLIDATION_MESSAGES,
            "reflect": REFLECT_MESSAGES, "evolve": EVOLVE_MESSAGES}
 
-# Pad probes toward the op-class's REAL payload size.
-#
-# These are STATIC numbers, deliberately not derived from live traffic at
-# runtime. Deriving them would close a feedback loop: traffic shapes the probe,
-# the probe decides which models the traffic goes to, and the routing then
-# changes what the traffic looks like. A static target keeps the probe an
-# independent yardstick.
-#
-# Measured 2026-10-01 over all non-probe samples in the live DB:
-#
-#   op_class       n      real p50    real p90   real p95   probe was
-#   retain      7311       12564       15432      15494     12152 (0.97x)
-#   consolidation 13366    33171       46950      68874    12152 (0.37x)
-#   reflect     22826       31758      149542     199130    12152 (0.38x)
-#   evolve        726          34        5060       5060   12152 (357x!)
-#
-# The old flat 12000 was wrong in BOTH directions. A flat pad UNDER-stated
-# consolidation and reflect by ~3x, which is the nim-proxy toy-probe defect
-# again: those lanes measure queue latency, not the work they will be handed.
-# It also OVER-stated evolve by 357x, spending a 12KB payload to probe a lane
-# whose real requests are ~34 characters -- pure waste, and it made evolve
-# probes look slower than the work they stand in for.
-#
-# Targets sit at the real p50, the size a request actually has half the time.
-# Sizing to p90 instead would make every probe cost 4x a typical request, and
-# the probe budget is shared with the 429-sensitive key.
+# The length of a usual request in characters. Fixed numbers: if they followed the
+# real requests, the choice of a model would change its own test.
+# A chat has no usual length, so its question stays short.
 PAD_CHARS = {"retain": 13000, "consolidation": 33000, "reflect": 32000,
              "evolve": 400}
 
-# Op classes whose padded payload is a JSON STREAM (space-separated objects).
-#
-# Measured 2026-10-01, this is consolidation and NOTHING else. Its real body is
-# a `{"facts": [...], "observations": []}` envelope, so the padding continues
-# in kind. The other lanes were checked against their real payloads and are
-# NOT JSON:
-#   - retain  real chunks are prose sentences the model reduces to a facts
-#     array; 645 real retain samples average 97 chars. A JSON document there
-#     measures a shape that never arrives.
-#   - evolve  the modal real payload is 306 chars of prose (238 of 726 samples);
-#     616 real evolve samples average 141 chars. JSON padding overstates it
-#     and, worse, splices a document onto a prose body -- which is why this
-#     list has two members and not four.
-#   - reflect prose by contract.
+# Lanes that are filled up with JSON and not with sentences.
 _JSON_OPS = {"consolidation"}
 
 _PROSE_FILLER = (
@@ -157,12 +109,7 @@ _JSON_FACT = {
 
 
 def _prose_filler(chars: int) -> str:
-    """Enough filler prose to reach `chars`, cycling the source sentences.
-
-    Cycling rather than repeating ONE sentence: a payload that is the same 118
-    characters 100 times is a shape no real request has, and a model can key
-    on the repetition instead of processing the content.
-    """
+    """At most `chars` of text. Several sentences, since a model may skip one that repeats."""
     out: list[str] = []
     size = 0
     i = 0
@@ -177,18 +124,7 @@ def _prose_filler(chars: int) -> str:
 
 
 def _json_filler(chars: int) -> str:
-    """A JSON fragment sequence of at most `chars`, shaped like real traffic.
-
-    Emits a sequence of complete JSON OBJECTS, space-separated, so the payload
-    is a valid JSON stream and every element parses on its own. The final
-    object is dropped rather than sliced: an earlier version truncated the
-    joined string at exactly `chars`, which cut the last object mid-token and
-    produced a body that would not parse -- a probe that ships a broken
-    document measures the model's error recovery, not its latency.
-
-    The objects continue consolidation's own `{"text", "context"}` fact shape,
-    so the stream is homogeneous with the envelope it follows.
-    """
+    """At most `chars` of whole JSON objects, so that nothing is cut in the middle."""
     out: list[str] = []
     size = 0
     i = 0
@@ -206,7 +142,7 @@ def _json_filler(chars: int) -> str:
 
 
 def probe_messages(op_class: str) -> list[dict]:
-    """Representative probe for an op_class: op-specific contract + realistic size."""
+    """The test question of a lane, filled up to its usual length."""
     base = PROMPTS.get(op_class, PROMPTS["retain"])
     messages = [dict(m) for m in base]
     pad = PAD_CHARS.get(op_class, 0)
@@ -215,10 +151,6 @@ def probe_messages(op_class: str) -> list[dict]:
         body = messages[user_idx]["content"]
         if len(body) < pad:
             room = pad - len(body)
-            # Reflect is the one lane that genuinely sends prose, so prose
-            # filler is right for it. The JSON lanes get JSON-shaped filler --
-            # appending prose after a JSON document would be a shape no real
-            # request has.
             filler = (_json_filler(room) if op_class in _JSON_OPS
                       else _prose_filler(room))
             sep = "\n" if op_class in _JSON_OPS else "\n\n"
@@ -235,14 +167,7 @@ def parse_content(response: dict) -> Optional[str]:
 
 
 def _tool_calls(response: dict) -> list:
-    """The assistant's tool calls, if any.
-
-    A reply that hands back `content: null` plus a populated `tool_calls` list
-    is a CORRECT response to a request that supplied tools — it is the model
-    doing the thing it was asked to do. Only a reply with neither is degenerate.
-    Hindsight's reflect agent is native tool-calling, so every one of its first
-    hops looks exactly like this.
-    """
+    """The tool calls of the answer. With tools, an answer without text is a right one."""
     try:
         msg = response["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
@@ -252,6 +177,7 @@ def _tool_calls(response: dict) -> list:
 
 
 def _strip_fences(text: str) -> str:
+    """The text without the ``` lines that some models put around JSON."""
     t = text.strip()
     if t.startswith("```"):
         t = t.split("\n", 1)[-1] if "\n" in t else t[3:]
@@ -267,13 +193,7 @@ _JSON_TYPES = {
 
 
 def caller_schema(request_body: Optional[dict]) -> Optional[dict]:
-    """The JSON schema the caller sent in `response_format`, if any.
-
-    Hindsight sends one on every structured call (litellm_llm.call ->
-    response_format={"type":"json_schema","json_schema":{"schema":...}}).
-    When present it IS the contract; op_class heuristics are only a fallback
-    for callers that send none (probes, plain clients).
-    """
+    """The JSON schema of the request, or None. It counts more than the rule of the lane."""
     if not isinstance(request_body, dict):
         return None
     rf = request_body.get("response_format")
@@ -289,21 +209,17 @@ def _type_ok(value, declared) -> bool:
     for name in names:
         py = _JSON_TYPES.get(name)
         if py is None:
-            return True            # unknown type keyword: do not judge
+            return True            # a type that is not known here
         if isinstance(value, bool) and name in ("integer", "number"):
-            continue               # bool is an int subclass, not a JSON number
+            continue               # True is an int in Python, but not in JSON
         if isinstance(value, py):
             return True
     return False
 
 
 def check_against_schema(parsed, schema: dict) -> tuple[bool, str]:
-    """Top-level conformance: type, required keys, property types, enums.
-
-    Deliberately shallow. The question is "did the model answer the shape the
-    caller asked for", not full JSON-Schema validation; the caller validates
-    deeply itself and retries. Nested violations are the caller's call.
-    """
+    """Does the top level fit: type, required keys, type and allowed values of each key?
+    What is deeper is left to the caller, who checks it anyway."""
     top = schema.get("type")
     if top is not None and not _type_ok(parsed, top):
         return False, f"schema: top-level is not {top}"
@@ -324,68 +240,18 @@ def check_against_schema(parsed, schema: dict) -> tuple[bool, str]:
 
 def check_fidelity(response: dict, op_class: str,
                    request_body: Optional[dict] = None) -> tuple[bool, str]:
-    """A model may serve an op_class only if it obeys the structured-output
-    contract: non-empty content, valid JSON, expected shape. Reasoning models
-    that leave `content` empty (output in reasoning_content) fail on purpose.
+    """Is this an answer? Returns (yes, reason).
 
-    The consolidation contract is the CREATES/UPDATES/DELETES envelope that
-    hindsight actually sends, not the {"observation_id","facts"} shape this
-    function used to demand. That mismatch was the 2026-08-24 wipeout: real
-    consolidation traffic returned a perfectly valid
-    `{"creates": [], "updates": [], "deletes": []}` and was scored
-    "missing/empty `facts` list" every time — 1,544 fidelity-fails, enough to
-    push all 26 candidates under min_success_rate so `ranked()` returned []
-    and /health read "no healthy candidates".
-
-    It stayed invisible because the PROBE asked for the wrong shape too: the
-    synthetic prompt requested {"observation_id","facts"}, models complied,
-    and probes passed 786/899 while real traffic failed 795/830. A checker
-    validated against its own probe rather than the caller's contract agrees
-    with itself forever. The probe prompt in CONSOLIDATION_MESSAGES is now the
-    real envelope, so probe and request are measured against one contract.
-
-    An EMPTY envelope is a valid, successful consolidation: "nothing to merge"
-    is a real answer. Only a missing/malformed envelope is a fidelity failure.
-
-    REFLECT IS PROSE. Hindsight's reflect agent asks for a grounded
-    natural-language synthesis; it sends no JSON schema and receives none.
-    Judging it by the retain `facts` contract rejected every CORRECT answer as
-    "content is not valid JSON (markdown/prose leak)" — the 2026-09-01 finding:
-    a live `auto/reflect` request tried 16 models, 12 fidelity-fail, and 503'd
-    after 280s, while `gpt-oss-120b` answered the same alias's underlying model
-    directly in 0.3s. The alias was ALSO mis-declared `op_class: "retain"` in
-    config, so its samples polluted the retain ranking with prose verdicts and
-    it never had a lane of its own. Its contract here is what the caller
-    actually needs: non-empty, non-degenerate text.
-    """
+    There must be text or a tool call. With a schema, the text must be JSON that fits.
+    The two JSON lanes have a fixed form, and an empty `creates`, `updates` and
+    `deletes` is a right answer there: nothing had to change."""
     content = parse_content(response)
     if not content or not content.strip():
-        # A tool call IS the answer when tools were supplied. Hindsight's
-        # reflect agent is native tool-calling: its first hops return
-        # `content: null` + `tool_calls: [...]`, which this function scored
-        # "empty content (reasoning-only or no output)" — 21 fidelity-fails
-        # across 9 models on 2026-09-01, every one of them a model correctly
-        # calling the recall tool it was handed. Two consecutive such verdicts
-        # floor a model out of the op_class, so the whole pool was demoted for
-        # doing the right thing. Distinguish "said nothing" from "acted".
         if _tool_calls(response):
             return True, "ok"
         return False, "empty content (reasoning-only or no output)"
 
     if op_class in ("reflect", "evolve") and caller_schema(request_body) is None:
-        # Deliberately minimal. The only reflect failure a probe can see is
-        # "said nothing" — which the empty-content check above already caught,
-        # including the reasoning-model split (content empty, output in
-        # reasoning_content). Anything stricter re-imports a format opinion the
-        # caller does not hold, and that is the bug this branch exists to fix.
-        #
-        # Evolve is prose too. Its callers are DSPy (ChatAdapter replies in
-        # `[[ ## field ## ]]` sections, not JSON) and the evolve script's
-        # "Reply with the single word: ok" smoke check. The facts heuristic
-        # scored 144 such correct answers "not valid JSON" and 23 literal 'ok'
-        # replies as failures; 11 of 11 real evolve requests failed in the
-        # week to 2026-10-27. A DSPy JSONAdapter call declares response_format
-        # and is judged by that schema below instead.
         return True, "ok"
 
     try:
@@ -393,16 +259,6 @@ def check_fidelity(response: dict, op_class: str,
     except (json.JSONDecodeError, ValueError):
         return False, "content is not valid JSON (markdown/prose leak)"
 
-    # The caller's own schema outranks the op_class heuristic. Hindsight 1.1
-    # sends several shapes down ONE alias: consolidation now also issues a
-    # 1-by-1 dedup call answering {"action","text","reason"}, which the
-    # envelope heuristic scored "missing creates/updates/deletes" — 307 of
-    # 321 consolidation fidelity-fails in 24h (2026-10-27) were correct dedup
-    # answers, pushing 11 of 13 pool models under the success floor. And
-    # retain's "nothing worth remembering" is {"facts": []}, which the
-    # heuristic's non-empty rule rejected 110 times. Same class as the
-    # 2026-08-24 wipeout: a checker validating its own guess at the contract
-    # instead of the contract the caller declared.
     schema = caller_schema(request_body)
     if schema is not None:
         return check_against_schema(parsed, schema)

@@ -11,7 +11,7 @@ from
 
     "we measured them 140 times, all failing"    (episode — provider outage)
 
-Those need OPPOSITE responses. check-mesh-pool-breadth read the empty dict and
+Those need OPPOSITE responses. A check that read the empty dict
 reported "every candidate is unproven, so routing is guesswork", sending an
 operator after whitelist rot in the middle of an outage.
 

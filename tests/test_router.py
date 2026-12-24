@@ -1,6 +1,6 @@
 """Behavior tests for the model-mesh router + index.
 
-Every test here encodes a lesson from the nim-proxy postmortem (2026-08-03):
+Every test here stands for something that went wrong with a fixed list of models:
 EOL models must be detected at request time, fallbacks must be real,
 breakers must open AND close, and the re-probe arm must rescue a total miss.
 Transport is injected; no network.

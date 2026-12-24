@@ -56,7 +56,7 @@ def test_probe_size_tracks_its_own_measured_real_traffic(op_class):
     come from OUTSIDE the code under test.
 
     Bounds are +/-30% of the measured real p50. A probe far under the real
-    traffic measures queue latency (the nim-proxy defect); far over it
+    traffic measures queue latency; far over it
     overstates cost and burns the shared rate-limited probe budget.
     """
     real_p50 = REAL_P50[op_class]
@@ -77,8 +77,8 @@ def test_pad_targets_are_not_flat():
     """The regression guard for the original defect, pinned to measurement.
 
     Consolidation and reflect run 2-4x larger payloads than evolve, whose real
-    traffic is ~300 chars. A flat PAD_CHARS is the nim-proxy defect again, and
-    it was wrong in BOTH directions at once: understating two lanes by ~3x and
+    traffic is ~300 chars. One flat length is
+    wrong in BOTH directions at once: understating two lanes by ~3x and
     overstating evolve by 357x.
     """
     assert len(set(PAD_CHARS.values())) > 1, (
