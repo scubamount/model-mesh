@@ -1,0 +1,12 @@
+{
+  "design": "Scuba Labs / Flame Carbon 1.1.0",
+  "source": "https://github.com/scubamount/scuba-labs",
+  "commit": "7fb21ed8e1d85fc08fc3169337acd7305f3bdee5",
+  "project": "model-mesh",
+  "files": {
+    "docs/header.png": "templates/model-mesh/github-header.png"
+  },
+  "sha256": {
+    "docs/header.png": "cc3b997d9de3c3727986869fde9813197a7f94b1c22f5716eb3eec708cbc37b3"
+  }
+}

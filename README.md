@@ -1,4 +1,4 @@
-<!-- header -->
+<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Model Mesh: One address. Many models"></a>
 
 # Model Mesh
 
@@ -97,3 +97,5 @@ To run the tests: `.venv/bin/pip install -e ".[dev]"`, then `.venv/bin/python -m
 ## Licence
 
 [Apache-2.0](LICENSE). It uses FastAPI (MIT), Uvicorn (BSD-3-Clause) and PyYAML (MIT). [NOTICE](NOTICE) names the projects that its waiting times come from. Not affiliated with NVIDIA or OpenAI.
+
+Part of [Scuba Labs](https://scubalabs.pages.dev/).
