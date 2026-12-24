@@ -123,11 +123,15 @@ class Index:
             known = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
             for mid in sorted(live_ids):
                 if mid not in known:
+                    # Another provider may have listed it before. It moves here.
                     self._conn.execute(
                         "INSERT INTO models (id, provider, first_seen, last_seen)"
-                        " VALUES (?,?,?,?)",
+                        " VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET"
+                        " provider=excluded.provider, last_seen=excluded.last_seen,"
+                        " eol_at=NULL, eol_reason=NULL",
                         (mid, provider, now, now),
                     )
+                    self._conn.execute("DELETE FROM breaker WHERE model_id=?", (mid,))
                     new.append(mid)
                 else:
                     self._conn.execute(

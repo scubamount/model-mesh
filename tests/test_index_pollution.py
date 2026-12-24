@@ -247,3 +247,17 @@ def test_breaker_transition_logs_a_warning(tmp_path, caplog):
     b = idx.breaker_get("m")
     assert b["state"] == "down", "3 consecutive transients must open the breaker"
 
+
+
+# --- two providers, one folder ----------------------------------------------
+
+def test_a_model_that_a_second_provider_lists_too_moves_there(tmp_path):
+    """Someone tries one provider, then writes another one into the settings.
+    Both serve some of the same models."""
+    index = Index(tmp_path / "two.db")
+    index.sync_catalog("first", {"v/shared", "v/only-first"})
+    index.mark_gone("v/shared", "http-404")
+    assert index.sync_catalog("second", {"v/shared", "v/new"})["new"] == ["v/new", "v/shared"]
+    assert sorted(index.live_models("second")) == ["v/new", "v/shared"]
+    assert index.live_models("first") == ["v/only-first"]
+    assert index.breaker_get("v/shared")["state"] == "healthy"
