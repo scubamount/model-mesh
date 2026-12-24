@@ -1,0 +1,33 @@
+# Model Mesh
+
+> A local server with an OpenAI-style address in front of hosted models. When a model fails, it answers with the next one.
+
+Use it when a program or an agent should keep one address and one model name while the models behind them come and go.
+
+- Start: `.venv/bin/model-mesh`, with the provider's key in `NVIDIA_API_KEY`. For another provider, write `~/.model-mesh/config.yaml` first.
+- Base URL: `http://127.0.0.1:8002/v1`. Model: `auto/chat`. Any API key: the server uses its own.
+- Try it without a key: `.venv/bin/python examples/failover.py`.
+
+## Addresses
+
+- `POST /v1/chat/completions`: the OpenAI form. `model` is an alias, or the full name of one model, which then gets no replacement.
+- `GET /v1/models`: the aliases and the known models.
+- `GET /health`: 200, or 503 when it can not answer.
+- `GET /mesh/status`: the order of the models, and why one is left out.
+- `POST /mesh/probe`: read the provider's list again and test the best models. Each test is a request with the user's key.
+
+## What to know
+
+- 503 means that every model failed. `models_tried` says why. 400 means that the request is wrong: do not send it again.
+- A request can take up to 280 seconds. Set the time limit of the client above that.
+- The answer comes in one piece, also with `stream: true`.
+- The server checks that an answer is there, not that it is right.
+- It has no login. Keep it on `127.0.0.1`.
+
+## Docs
+
+- [How it picks a model](docs/routing.md)
+- [Settings](docs/settings.md)
+- [HTTP interface](docs/api.md)
+- [Run it all the time](docs/service.md)
+- [Security](SECURITY.md)

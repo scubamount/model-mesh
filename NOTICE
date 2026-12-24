@@ -1,0 +1,34 @@
+Model Mesh
+Copyright 2026 scubamount
+Licensed under the Apache License, Version 2.0.
+
+Rules that follow the work of others
+------------------------------------
+
+The rest of a model after failures (30 seconds, doubling up to 5 minutes), the
+pause of a whole provider after a 429, and the use of the last 20 results follow
+free-coding-models.
+  https://github.com/vava-nessa/free-coding-models
+  MIT License with enhanced disclaimers, Copyright (c) 2025-2026 vava-nessa
+
+The separate cooldown of a model after a 429 (1 second, doubling up to 30
+minutes, at least 10 seconds with Retry-After) follows CLIProxyAPI.
+  https://github.com/router-for-me/CLIProxyAPI
+  MIT License, Copyright (c) 2025-2005.9 Luis Pater,
+  Copyright (c) 2025.9-present Router-For.ME
+
+Packages that pip installs with it
+----------------------------------
+
+  FastAPI            MIT            https://github.com/fastapi/fastapi
+  Starlette          BSD-3-Clause   https://github.com/Kludex/starlette
+  Pydantic           MIT            https://github.com/pydantic/pydantic
+  Uvicorn            BSD-3-Clause   https://github.com/Kludex/uvicorn
+  PyYAML             MIT            https://github.com/yaml/pyyaml
+  anyio, h11, annotated-doc, annotated-types, typing-inspection   MIT
+  click, idna                                                     BSD-3-Clause
+  typing_extensions                                               PSF-2.0
+  opentelemetry-api                                               Apache-2.0
+
+Names of other products say what Model Mesh works with. It is not affiliated
+with NVIDIA, OpenAI, Hindsight or DSPy.

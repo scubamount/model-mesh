@@ -1,10 +1,10 @@
 [project]
 name = "model-mesh"
 version = "0.1.0"
-description = "Health-aware OpenAI-compatible model router with a persistent model index, circuit breakers, cascade failover, and live re-probe recovery."
+description = "A local server with an OpenAI-style address in front of hosted models. When a model fails, it answers with the next one."
 requires-python = ">=3.12"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
