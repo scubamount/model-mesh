@@ -2,14 +2,14 @@
 
 # Model Mesh
 
-A local server with an OpenAI-style address in front of hosted models. When a model fails, it answers with the next one.
+One local address for hosted models. With an alias, Model Mesh can try another model if the first fails.
 
-Hosted models get busy, hang or disappear. With Model Mesh, your program keeps one address and one model name, `auto/chat`. The server picks a model that works.
+Point your OpenAI client at Model Mesh and use an alias such as `auto/chat`. If all attempts fail, the server can return `503`. A full model name selects only that model.
 
 ## What you get
 
 - **One name for many models.** `auto/chat` stands for all text models that your provider lists.
-- **An answer from the next model.** After an error, an empty answer or 90 seconds without one, the same request goes to the next model.
+- **A second attempt.** With an alias, an error, an empty answer or a 90-second timeout can send the request to another model.
 - **A memory of what works.** The next request starts with a model that answered. A model that hangs, or fails three times in a row, is left out for 30 seconds, then longer, up to 5 minutes.
 - **The reason for each choice.** `GET /mesh/status` shows the order of the models and why one is left out.
 
@@ -82,7 +82,7 @@ provider:
 - A model that hangs costs about 90 seconds before the next one is asked. Three of them use up the time of a request, and it ends with an error. If you want short answers, [set a shorter limit](docs/settings.md#time-limits).
 - The server checks that an answer is there, not that it is right. The size in a name is only a guess at quality. You can [name the models yourself](docs/settings.md#aliases).
 - An answer comes in one piece, also when a program asks for a stream.
-- When a model fails, your text also goes to the next one. All models belong to the one provider in your settings.
+- When an alias retries, another model receives your text. All models belong to the one provider in your settings.
 - The server has no login. Keep it on `127.0.0.1`. [SECURITY.md](SECURITY.md) says what it stores and sends.
 
 ## More

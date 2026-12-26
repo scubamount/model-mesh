@@ -1,6 +1,6 @@
 # Model Mesh
 
-> A local server with an OpenAI-style address in front of hosted models. When a model fails, it answers with the next one.
+> One local address for hosted models. With an alias, Model Mesh can try another model if the first fails.
 
 Use it when a program or an agent should keep one address and one model name while the models behind them come and go.
 
