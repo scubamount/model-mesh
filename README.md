@@ -1,5 +1,4 @@
-<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Model Mesh: One address. Many models"></a>
-
+<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Model Mesh: One address. Many models. Three glass nodes form a triangle."></a>
 # Model Mesh
 
 Point your OpenAI client at one local address for hosted models. Use an alias such as `auto/chat` to let Model Mesh try another model if the first fails. A full model name selects only that model.
@@ -85,6 +84,10 @@ provider:
 - When an alias retries, another model receives your text. All models belong to the one provider in your settings.
 - The server has no login. Keep it on `127.0.0.1`. [SECURITY.md](SECURITY.md) says what it stores and sends.
 
+## What changed in 0.1.1
+
+If a connection breaks before the full answer arrives, an alias can try another model. The log hides your provider key even if it appears in the text. Run `model-mesh --version` to check your installation.
+
 ## More
 
 - [How it picks a model](docs/routing.md)
@@ -99,3 +102,5 @@ To run the tests: `.venv/bin/pip install -e ".[dev]"`, then `.venv/bin/python -m
 [Apache-2.0](LICENSE). It uses FastAPI (MIT), Uvicorn (BSD-3-Clause) and PyYAML (MIT). [NOTICE](NOTICE) names the projects that its waiting times come from. Not affiliated with NVIDIA or OpenAI.
 
 Part of [Scuba Labs](https://scubalabs.pages.dev/).
+
+The code is open under the Apache License 2.0. The Scuba Labs name, signs, pictures, films and design are not part of that license.

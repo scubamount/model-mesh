@@ -335,6 +335,7 @@ def test_a_broken_schema_does_not_end_the_request(provider, broken):
 @pytest.mark.parametrize("body", [
     b"{nope", b"[]", b'{"model": "auto/chat"}',
     b'{"model": "auto/chat", "messages": ["hi"]}',
+    pytest.param(b"[" * 200_000, id="too-deep"),
 ])
 def test_a_body_that_is_not_a_chat_is_a_400(provider, body):
     with TestClient(A.app) as client:

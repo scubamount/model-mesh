@@ -206,7 +206,7 @@ def _reply(answer: dict, stream: bool, headers: dict | None = None) -> Response:
 async def chat_completions(request: Request):
     try:
         body = await request.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         body = None
     messages = body.get("messages") if isinstance(body, dict) else None
     if not (isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):

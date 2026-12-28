@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+// Objects belong to the current request. No handle crosses a request boundary.
+@repr(transparent) @derive(Copy) struct Py { priv raw: u64 }
+extern service Python {
+    fn mark() -> u64 = "mesh_mark"
+    fn release(mark: u64) = "mesh_release"
+    fn call(obj: Py, name: std.ffi.CStr, args: [Py]) -> Py = "mesh_call"
+    fn attr(obj: Py, name: std.ffi.CStr) -> Py = "mesh_attr"
+    fn set_attr(obj: Py, name: std.ffi.CStr, value: Py) = "mesh_set_attr"
+    fn get(obj: Py, name: std.ffi.CStr) -> Py = "mesh_get"
+    fn at(obj: Py, index: u64) -> Py = "mesh_at"
+    fn len(obj: Py) -> u64 = "mesh_len"
+    fn truth(obj: Py) -> bool = "mesh_truth"
+    fn is_none(obj: Py) -> bool = "mesh_is_none"
+    fn is_dict(obj: Py) -> bool = "mesh_is_dict"
+    fn is_list(obj: Py) -> bool = "mesh_is_list"
+    fn eq(obj: Py, name: std.ffi.CStr) -> bool = "mesh_eq"
+    fn number(obj: Py) -> f64 = "mesh_number"
+    fn decimal(value: f64) -> Py = "mesh_decimal"
+    fn integer(value: u64) -> Py = "mesh_integer"
+    fn boolean(value: bool) -> Py = "mesh_boolean"
+    fn string(value: std.ffi.CStr) -> Py = "mesh_string"
+    fn nothing() -> Py = "mesh_none"
+    fn dict() -> Py = "mesh_dict"
+    fn list() -> Py = "mesh_list"
+    fn put(obj: Py, key: Py, value: Py) = "mesh_put"
+    fn append(obj: Py, value: Py) = "mesh_append"
+}
+fn Py.call(obj: Py, name: std.ffi.CStr, args: [Py]) -> Py needs { Python } { Python.call(obj, name, args) }
+fn Py.attr(obj: Py, name: std.ffi.CStr) -> Py needs { Python } { Python.attr(obj, name) }
+fn Py.get(obj: Py, name: std.ffi.CStr) -> Py needs { Python } { Python.get(obj, name) }
+fn Py.at(obj: Py, index: u64) -> Py needs { Python } { Python.at(obj, index) }
+fn Py.len(obj: Py) -> u64 needs { Python } { Python.len(obj) }
+fn Py.truth(obj: Py) -> bool needs { Python } { Python.truth(obj) }
+fn Py.none(obj: Py) -> bool needs { Python } { Python.is_none(obj) }
+fn Py.eq(obj: Py, value: std.ffi.CStr) -> bool needs { Python } { Python.eq(obj, value) }
+fn Py.num(obj: Py) -> f64 needs { Python } { Python.number(obj) }
+fn Py.field(obj: Py, name: std.ffi.CStr) -> f64 needs { Python } { obj.attr(name).num() }
+fn Py.put(obj: Py, name: std.ffi.CStr, value: Py) needs { Python } { Python.put(obj, text(name), value) }
+fn Py.push(obj: Py, value: Py) needs { Python } { Python.append(obj, value) }
+fn text(value: std.ffi.CStr) -> Py needs { Python } { Python.string(value) }
+fn integer(value: u64) -> Py needs { Python } { Python.integer(value) }
+fn decimal(value: f64) -> Py needs { Python } { Python.decimal(value) }
+fn fmt(pattern: std.ffi.CStr, args: [Py]) -> Py needs { Python } { text(pattern).call(c"format", args) }
+
+@derive(Copy) struct Context { host: Py, router: Py, cfg: Py, db: Py }
+fn context(host: Py) -> Context needs { Python } {
+    let router = host.attr(c"router")
+    Context { host, router, cfg: router.attr(c"cfg"), db: router.attr(c"index") }
+}
+@derive(Copy) struct Lane {
+    ctx: Context, op: Py, fixed: bool, timeout: f64, probe_timeout: f64, ceiling: f64
+}
+fn lane(ctx: Context, op: Py) -> Lane needs { Python } {
+    let timeout = ctx.cfg.call(c"request_timeout_for", [op]).num()
+    let probe_timeout = ctx.cfg.call(c"probe_timeout_for", [op]).num()
+    let ceiling = std.num.min(std.num.max(ctx.cfg.field(c"max_p95_ms_for_eligibility"),
+        timeout * 1000.0 * (75.0 / 90.0)), ctx.cfg.field(c"total_budget_s") * 500.0)
+    Lane { ctx, op, fixed: ctx.host.call(c"fixed", [op]).truth(), timeout, probe_timeout, ceiling }
+}
+fn Context.now(ctx: Context) -> f64 needs { Python } { ctx.host.call(c"time", []).num() }
+fn Context.mono(ctx: Context) -> f64 needs { Python } { ctx.host.call(c"monotonic", []).num() }

@@ -195,11 +195,24 @@ def _read_by(resp, deadline: float) -> bytes:
     """The whole body, or TimeoutError at the deadline. The timeout of a socket
     starts again with every byte, so a provider that sends blank lines while it
     waits would never reach it."""
+    # urllib exposes no timeout setter. CPython's buffered reader wraps a SocketIO.
+    sock = getattr(getattr(resp.fp, "raw", None), "_sock", None)
     parts = []
-    while part := resp.read1():
-        parts.append(part)
-        if time.monotonic() > deadline:
+    while not resp.isclosed():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("the answer was not complete in time")
+        if sock is not None:
+            sock.settimeout(remaining)
+        part = resp.read1()
+        if not part:
+            break
+        parts.append(part)
+    if time.monotonic() > deadline:
+        raise TimeoutError("the answer was not complete in time")
+    # read1(), unlike read(), returns EOF even when Content-Length promised more.
+    if resp.length:
+        raise http.client.IncompleteRead(b"".join(parts), resp.length)
     return b"".join(parts)
 
 
@@ -359,7 +372,7 @@ class Router:
                     return 599, {"error": "malformed upstream body"}
         except urllib.error.HTTPError as e:
             try:
-                payload = _parse(_read_by(e, deadline))
+                payload = _parse(_read_by(e.fp, deadline))
             except Exception:
                 payload = {"error": str(e)}
             if e.code == 429:
@@ -622,13 +635,15 @@ class Router:
                                   FIDELITY_FAIL_STATUS, ms, payload_chars,
                                   request_id=request_id)
                 # A message can also be a list of parts, or have no content.
-                texts = [str(m.get("content")) for m in body.get("messages") or [{}]]
+                messages = body.get("messages") or [{}]
                 logger.warning(
                     "fidelity-fail model=%s op_class=%s source=%s "
                     "payload_chars=%d why=%s system=%.200r user_tail=%.300r "
                     "response=%.300r",
                     model_id, op_class, source, payload_chars, why,
-                    texts[0], texts[-1][-300:], hide_key(key, parse_content(payload) or ""),
+                    hide_key(key, str(messages[0].get("content"))),
+                    hide_key(key, str(messages[-1].get("content")))[-300:],
+                    hide_key(key, parse_content(payload) or ""),
                 )
                 self._fidelity_fail(model_id, op_class)
                 return payload, Attempt(model_id, FIDELITY_FAIL_STATUS, ms, why)

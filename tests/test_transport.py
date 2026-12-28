@@ -86,6 +86,19 @@ class Provider(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             self.wfile.write(b'10\r\n{"choices": [{"m\r\n')
+        elif model == "v/short-120b":
+            data = json.dumps(ANSWER).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data) + 1))
+            self.end_headers()
+            self.wfile.write(data)
+        elif model == "v/late-120b":
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            time.sleep(0.7)
+            self.wfile.write(b"{")
+            time.sleep(1)
         elif model == "v/garbles-120b":
             self.send_response(200)
             self.end_headers()
@@ -142,9 +155,19 @@ def test_the_time_limit_holds_while_the_provider_sends_blank_lines(
     assert time.monotonic() - start < 1.5
 
 
+def test_a_late_first_byte_does_not_restart_the_timeout(tmp_path, base):
+    router = _router(tmp_path, base, request_timeout_s=1)
+    start = time.monotonic()
+    result = router.route(["v/late-120b", "v/works-8b"], {"messages": []}, "chat")
+    assert result.ok and result.model_id == "v/works-8b"
+    assert result.attempts[0].status == "http-598"
+    assert time.monotonic() - start < 1.4
+
+
 @pytest.mark.parametrize("model,status,reason", [
     ("v/lists-70b", "http-503", "overloaded"),        # the error is a list
     ("v/breaks-120b", "http-598", "IncompleteRead"),  # the line goes dead halfway
+    ("v/short-120b", "http-598", "IncompleteRead"),   # valid JSON but the transfer ended early
     ("v/garbles-120b", "http-599", "malformed"),      # the answer is not text
 ])
 def test_an_odd_failure_moves_on_to_the_next_model(tmp_path, base, model, status, reason):
@@ -204,6 +227,14 @@ def test_a_key_that_the_provider_repeats_is_not_shown(tmp_path, base, code, capl
     router = Router(Index(tmp_path / "t.db"), base, SECRET, RouterConfig())
     _, attempt = router.dial(f"v/quotes-{code}", {"messages": []}, "retain", "request")
     assert attempt.status != "ok" and SECRET[:6] not in attempt.detail + caplog.text
+
+
+def test_a_key_in_the_messages_is_not_logged_on_a_bad_reply(tmp_path, base, caplog):
+    router = Router(Index(tmp_path / "t.db"), base, SECRET, RouterConfig())
+    messages = [{"role": "system", "content": SECRET}, {"role": "user", "content": SECRET}]
+    _, attempt = router.dial("v/odd-message-null", {"messages": messages}, "chat", "request")
+    assert attempt.status == "fidelity-fail"
+    assert SECRET not in caplog.text
 
 
 def test_a_key_in_the_status_line_of_the_list_is_not_shown(base):

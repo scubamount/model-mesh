@@ -32,3 +32,5 @@ Packages that pip installs with it
 
 Names of other products say what Model Mesh works with. It is not affiliated
 with NVIDIA, OpenAI, Hindsight or DSPy.
+
+The code is open under the Apache License 2.0. The Scuba Labs name, signs, pictures, films and design are not part of that license.

@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+fn candidates(c: Context, alias: Py) -> Py needs { Python } {
+    let pool = Python.list()
+    let live = c.db.call(c"live_models", [c.host.attr(c"provider")])
+    let include = alias.get(c"include")
+    let exclude = alias.get(c"exclude")
+    for i in 0..live.len() {
+        let id = live.at(i)
+        let name = id.call(c"lower", [])
+        if include.truth() && !c.host.call(c"matches", [name, include]).truth() { continue }
+        if exclude.truth() && c.host.call(c"matches", [name, exclude]).truth() { continue }
+        pool.push(id)
+    }
+    pool
+}
+
+priv fn size_tier(c: Context, id: Py) -> u64 needs { Python } {
+    let overrides = c.cfg.attr(c"tier_overrides")
+    if overrides.truth() && overrides.call(c"__contains__", [id]).truth() {
+        let value = overrides.call(c"get", [id])
+        return std.num.clamp(c.host.call(c"int", [value]).num().to_u64(), 1, 5)
+    }
+    let name = id.call(c"lower", [])
+    let size = c.host.call(c"parameters", [name])
+    if size.none() { return c.host.call(c"word_tier", [name]).num().to_u64() }
+    let n = size.num()
+    if n >= 100.0 { return 5 }
+    if n >= 45.0 { return 4 }
+    if n >= 18.0 { return 3 }
+    if n >= 7.0 { return 2 }
+    1
+}
+
+@derive(Copy) struct Evidence { n: u64, rate: f64, p95: f64 }
+
+// Routing never reads jitter or spike counts. Keep the same sample window and
+// order statistic without asking the status page to compute those fields.
+priv fn evidence(l: Lane, id: Py) -> Evidence needs { Python } {
+    let mark = Python.mark()
+    defer Python.release(mark)
+    let rows = l.ctx.host.call(c"samples", [id, l.op])
+    let n = rows.len()
+    if n == 0 { return Evidence { n, rate: 0.0, p95: 0.0 } }
+    let ok = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let row = rows.at(i)
+        if row.at(1).eq(c"ok") {
+            let value = row.at(0)
+            if !value.none() { ok.push(value.num()) }
+        }
+    }
+    if ok.is_empty() { return Evidence { n, rate: 0.0, p95: 30000.0 } }
+    ok.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let index = std.num.max(1u64, (ok.len().to_f64() * 0.95).to_u64()) - 1
+    let rate = ((ok.len().to_f64() / n.to_f64()) * 1000.0).round_ties_even() / 1000.0
+    Evidence { n, rate, p95: ok[index] }
+}
+
+fn cooling(ctx: Context, breaker: Py) -> bool needs { Python } {
+    let state = breaker.get(c"state")
+    (state.eq(c"auth") || state.eq(c"down")) && ctx.now() < breaker.get(c"cooldown_until").num()
+}
+
+fn exclusion(l: Lane, id: Py) -> Py needs { Python } {
+    let c = l.ctx
+    let b = c.db.call(c"breaker_get", [id])
+    if b.get(c"state").eq(c"gone") { return text(c"gone") }
+    if c.router.call(c"quota_left", [id]).num() > 0.0 { return text(c"quota_cooldown") }
+    if cooling(c, b) && (b.get(c"state").eq(c"down") || !c.router.call(c"_key_is_new", []).truth()) {
+        return text(c"breaker_cooldown")
+    }
+    if !c.db.call(c"unrebutted_reject", [id, l.op]).none() { return text(c"reject") }
+    if c.router.call(c"_fidelity_cooldown_left", [id, l.op]).num() > 0.0 { return text(c"fidelity_cooldown") }
+    let score = evidence(l, id)
+    if score.n == 0 { return Python.nothing() }
+    let n = score.n.to_f64()
+    let rate = score.rate
+    let low = rate < c.cfg.field(c"min_success_rate")
+    if n < c.cfg.field(c"min_samples_for_floor") {
+        let failures = (n * (1.0 - rate)).round_ties_even()
+        if low && n - failures >= 1.0 && failures >= c.cfg.field(c"min_failures_for_thin_floor") {
+            return text(c"thin_evidence_floor")
+        }
+        return Python.nothing()
+    }
+    if low { return text(c"success_floor") }
+    let p95 = score.p95
+    if p95 > l.ceiling { return text(c"latency_floor") }
+    let limit = l.timeout * 1000.0
+    let expected = rate * p95 + (1.0 - rate) * limit
+    if expected + limit > c.cfg.field(c"total_budget_s") * 1000.0 { return text(c"budget_floor") }
+    Python.nothing()
+}
+
+@derive(Copy) struct Candidate {
+    id: Py, index: u64, name_order: u64, bucket: u64, tier: u64, latency: f64, asked: bool
+}
+priv fn compare(a: Candidate, b: Candidate) -> Ordering {
+    if a.asked != b.asked { return if a.asked { .Greater } else { .Less } }
+    if a.bucket != b.bucket { return a.bucket.cmp(b.bucket) }
+    if a.tier != b.tier { return b.tier.cmp(a.tier) }
+    if a.latency < b.latency { return .Less }
+    if a.latency > b.latency { return .Greater }
+    a.name_order.cmp(b.name_order)
+}
+
+// Re-probes see the results of the first round, including models now at rest.
+fn rank(l: Lane, pool: Py, names: Py, asked: Vec<bool>, excluded: Py) -> Vec<Candidate> needs { Python } {
+    let order = Vec.with_capacity<Candidate>(pool.len())
+    let limit = l.ctx.cfg.field(c"overload_p95_ms")
+    for i in 0..pool.len() {
+        let id = pool.at(i)
+        if !excluded.none() {
+            let reason = exclusion(l, id)
+            if !reason.none() {
+                Python.put(excluded, id, reason)
+                continue
+            }
+        }
+        let score = evidence(l, id)
+        let latency = score.p95
+        let bucket: u64 = if score.n == 0 { 2 } else if score.rate <= 0.0 { 3 }
+            else if latency >= limit { 1 } else { 0 }
+        let tier = size_tier(l.ctx, id)
+        order.push(Candidate { id, index: i, name_order: names.at(i).num().to_u64(),
+            bucket, tier, latency, asked: asked[i] })
+    }
+    order.sort_by { a, b => compare(a, b) }
+    order
+}
