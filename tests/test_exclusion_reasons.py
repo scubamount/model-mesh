@@ -165,6 +165,19 @@ def test_each_routed_request_appends_one_exclusion_record(client):
     assert rec["excluded_by"] == {"success_floor": 1}
     assert rec["ok"] is True
     assert rec["pool"] - rec["ranked"] == 1
+    import sqlite3
+    with sqlite3.connect(home / "http.db") as db:
+        for record in map(json.loads, lines):
+            samples = db.execute(
+                "SELECT status FROM samples WHERE request_id=?",
+                (record["request_id"],),
+            ).fetchall()
+            assert samples == [("ok",)]
+            assert record["dial_count"] == 1
+            assert record["skip_counts"] == {}
+            assert record["terminal_category"] == "success"
+            assert record["elapsed_ms"] >= 0
+        assert len({json.loads(line)["request_id"] for line in lines}) == 2
 
 
 def test_mesh_status_publishes_reasons(client):

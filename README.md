@@ -76,6 +76,10 @@ provider:
 4. When the provider says "slow down" (429), the server waits as long as it asks, up to 60 seconds. All models share your key, so it does not ask another one in that time.
 5. The results go into a SQLite file in `~/.model-mesh`: model names, times and status codes. Your texts are not in it.
 
+`audit/exclusions.jsonl` records each routed request without its text. Use `request_id` to find its rows in the SQLite `samples` table. Leave out `source = 'probe'` when checking whether the client got an answer: a test question can succeed even when the request fails.
+
+`elapsed_ms` measures the whole route. `dial_count` includes recovery probes (`probe_dial_count`). `status_counts` counts calls by outcome and `skip_counts` counts local skips by reason. `terminal_category` reports success, an exhausted budget, failed calls, only local skips or no attempts. Older records lack these fields.
+
 ## Limits
 
 - A model that hangs costs about 90 seconds before the next one is asked. Three of them use up the time of a request, and it ends with an error. If you want short answers, [set a shorter limit](docs/settings.md#time-limits).
