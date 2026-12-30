@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+@derive(Copy) pub struct Route {
+    pub attempts: Py, pub excluded: Py, pub answer: Py, pub model: Py,
+    pub probe_dial_count: u64 = 0, pub passed_probes: u64 = 0,
+    pub refused: bool = false, pub swept: bool = false, pub reprobed: bool = false,
+    pub all_reject: bool = true, pub all_unauthorized: bool = true, pub auth: bool = false
+}
+pub fn Route.add(mut r: Route, a: Attempt) needs { Python } {
+    r.attempts.push(a.record)
+    r.all_reject = r.all_reject && reject(a.code)
+    r.all_unauthorized = r.all_unauthorized && a.code == 401
+    r.auth = r.auth || a.code == 401 || a.code == 403
+    if a.ok {
+        r.answer = a.answer
+        r.model = a.record.get(c"model_id")
+    }
+}
+priv fn wrong_key(r: Route, pool: Py, l: Lane) -> bool needs { Python } {
+    if !r.all_unauthorized || !r.attempts.truth() { return false }
+    for i in 0..pool.len() {
+        if l.ctx.db.call(c"last_success_ts", [pool.at(i), l.op]).truth() { return false }
+    }
+    true
+}
+priv fn starved(id: Py, left: f64, minimum: Py, phase: std.ffi.CStr) -> Attempt needs { Python } {
+    skip(id, c"skipped-budget", fmt(c"{} budget {:.1f}s below min_useful_dial_s {}s", [text(phase), decimal(left), minimum]))
+}
+priv fn ask(mut r: Route, l: Lane, id: Py, body: Py, request_id: Py, left: f64, sweep: bool) needs { Python } {
+    let minimum = l.ctx.cfg.attr(c"min_useful_dial_s")
+    if !sweep && left <= 1.0 {
+        r.add(skip(id, c"skipped-budget", text(c"cascade budget exhausted")))
+    } else if left <= 1.0 || left < minimum.num() {
+        r.add(starved(id, left, minimum, c"remaining"))
+    } else {
+        let source = if sweep { text(c"sweep") } else { text(c"request") }
+        r.add(dial(l, id, body, source, std.num.min(l.timeout, left), request_id))
+        if sweep { r.swept = true }
+    }
+}
+
+pub fn route(l: Lane, pool: Py, body: Py, request_id: Py) -> Route needs { Python } {
+    let c = l.ctx
+    let r = Route { attempts: Python.list(), excluded: Python.dict(), answer: Python.nothing(), model: Python.nothing() }
+    let messages = c.host.call(c"probe_messages", [l.op])
+    let deadline = c.mono() + c.cfg.field(c"total_budget_s")
+    let minimum = c.cfg.attr(c"min_useful_dial_s")
+    let names = c.host.call(c"name_order", [pool])
+    let asked = Vec.filled<bool>(pool.len(), false)
+    let order = rank(l, pool, names, asked, r.excluded)
+    let count = std.num.min(order.len(), c.cfg.field(c"max_attempts").to_u64())
+    for i in 0..count {
+        let m = order[i]
+        asked[m.index] = true
+        let left = deadline - c.mono()
+        ask(mut r, l, m.id, body, request_id, left, false)
+        if !r.answer.none() { return r }
+        if left <= 1.0 || left < minimum.num() { break }
+    }
+    r.refused = !l.fixed && r.attempts.truth() && r.all_reject
+    if r.refused || wrong_key(r, pool, l) { return r }
+
+    let box_end = c.mono() + std.num.max(15.0, (deadline - c.mono()) * 0.25)
+    let fresh = Vec.new<Candidate>()
+    let tested: u64 = 0
+    let top = c.cfg.field(c"reprobe_top_n").to_u64()
+    for m in rank(l, pool, names, asked, Python.nothing()) {
+        if tested >= top || deadline - c.mono() <= 1.0 || box_end - c.mono() <= 1.0 { break }
+        if c.db.call(c"breaker_get", [m.id]).get(c"state").eq(c"gone") || c.router.call(c"quota_left", [m.id]).num() > 0.0 { continue }
+        let left = std.num.min(deadline - c.mono(), box_end - c.mono())
+        if left < minimum.num() {
+            r.add(starved(m.id, left, minimum, c"re-probe"))
+            continue
+        }
+        tested += 1
+        let probe = Python.dict()
+        probe.put(c"model", m.id)
+        probe.put(c"messages", messages)
+        probe.put(c"max_tokens", integer(4096))
+        probe.put(c"temperature", integer(0))
+        probe.put(c"stream", Python.boolean(false))
+        let a = dial(l, m.id, probe, text(c"probe"), std.num.min(l.probe_timeout, left), request_id)
+        if !a.record.get(c"latency_ms").none() { r.probe_dial_count += 1 }
+        if a.ok {
+            r.passed_probes += 1
+            fresh.push(m)
+        } else {
+            r.add(a)
+            if wrong_key(r, pool, l) { return r }
+        }
+    }
+    for m in fresh {
+        asked[m.index] = true
+        ask(mut r, l, m.id, body, request_id, deadline - c.mono(), false)
+        if !r.answer.none() {
+            r.reprobed = true
+            return r
+        }
+    }
+    if !c.cfg.attr(c"sweep_on_total_miss").truth() { return r }
+    let remaining = Vec.new<u64>()
+    for i in count..order.len() { remaining.push(order[i].index) }
+    for i in 0..pool.len() {
+        if r.excluded.call(c"__contains__", [pool.at(i)]).truth() { remaining.push(i) }
+    }
+    let swept: u64 = 0
+    for i in remaining {
+        if swept >= c.cfg.field(c"sweep_max_models").to_u64() { break }
+        if asked[i] { continue }
+        let id = pool.at(i)
+        let b = c.db.call(c"breaker_get", [id])
+        if b.get(c"state").eq(c"gone") || cooling(c, b) { continue }
+        let left = deadline - c.mono()
+        ask(mut r, l, id, body, request_id, left, true)
+        if !r.answer.none() { return r }
+        if left > 1.0 && left >= minimum.num() { swept += 1 }
+    }
+    r
+}

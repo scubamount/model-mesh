@@ -18,12 +18,12 @@ subprocess.run(
         "--emit",
         "staticlib",
         "--emit-header",
-        "build/mesh.h",
+        build / "mesh.h",
         "-o",
-        "build/libmesh.a",
+        build / "libmesh.a",
     ],
     check=True,
-    cwd=root,
+    cwd=root / "hybrid",
 )
 subprocess.run(
     [
