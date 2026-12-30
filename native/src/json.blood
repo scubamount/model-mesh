@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+fn obj() -> std.json.Value { .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+fn arr() -> std.json.Value { .List { items: std.buf.new<std.json.Value>() } }
+fn js(x: str) -> std.json.Value { .Str { value: x.clone() } }
+fn jn(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+fn ju(x: u64) -> std.json.Value { std.json.Value.from_u64(x) }
+fn jb(x: bool) -> std.json.Value { .Bool { value: x } }
+fn parse(x: str) -> std.json.Value { std.json.Value.parse(x) ?? .Null }
+fn get(x: std.json.Value, k: str) -> std.json.Value { x.get(k) ?? .Null }
+fn at(x: std.json.Value, i: u64) -> std.json.Value { x.at(i) ?? .Null }
+fn keys(x: std.json.Value) -> Vec<str> {
+    if x is .Object { keys: names, .. } { return names.view_of().to_vec() }
+    Vec.new<str>()
+}
+fn put(mut x: std.json.Value, k: str, move v: std.json.Value) {
+    let old = std.mem.replace(mut x, std.json.Value.Null)
+    let .Object { keys: names, values } = move old else { x = obj(); return }
+    for i in 0..names.len() {
+        if names.get(i) == k {
+            values.set(i, move v)
+            x = .Object { keys: move names, values: move values }
+            return
+        }
+    }
+    names.push(k.clone())
+    values.push(move v)
+    x = .Object { keys: move names, values: move values }
+}
+fn push(mut x: std.json.Value, move v: std.json.Value) {
+    let old = std.mem.replace(mut x, std.json.Value.Null)
+    let .List { items } = move old else { x = arr(); return }
+    items.push(move v)
+    x = .List { items: move items }
+}
+fn remove(mut x: std.json.Value, k: str) -> std.json.Value {
+    if x.get_view(k).is_none() { return .Null }
+    let old = std.mem.replace(mut x, std.json.Value.Null)
+    let .Object { keys: names, values } = move old else { return .Null }
+    let result = std.json.Value.Null
+    for i in 0..names.len() {
+        if names.get(i) == k {
+            for j in (i + 1)..names.len() {
+                names.swap(j - 1, j)
+                values.swap(j - 1, j)
+            }
+            let _ = names.pop()
+            result = values.pop()
+            break
+        }
+    }
+    x = .Object { keys: move names, values: move values }
+    result
+}
+fn string(x: std.json.Value) -> str { x.as_str() ?? "" }
+fn number(x: std.json.Value) -> f64 { x.as_f64() ?? 0.0 }
+fn truth(x: std.json.Value) -> bool {
+    if x.is_bool() { return x.as_bool() ?? false }
+    if x.is_number() { return number(x) != 0.0 }
+    x.len() != 0
+}
+fn field(x: std.json.Value, k: str) -> str {
+    if x.get_view(k) is .Some(v) { return string(v) }
+    ""
+}
+fn num(x: std.json.Value, k: str) -> f64 {
+    if x.get_view(k) is .Some(v) { return number(v) }
+    0.0
+}
+fn strings(xs: Vec<str>) -> std.json.Value {
+    let out = arr()
+    for s in xs { push(mut out, js(s)) }
+    out
+}
+fn inc(mut x: std.json.Value, k: str) {
+    let n = num(x,k).to_u64()
+    put(mut x,k,ju(n+1))
+}
+fn one(k: str, move v: std.json.Value) -> std.json.Value { let out = obj(); put(mut out,k,move v); out }
+fn fixed_dec(x: f64, digits: u8) -> str {
+    let s = ""
+    std.text.push_f64_ties_even(mut s,x,digits)
+    s
+}
+fn char_count(s: str) -> u64 { let n = 0u64; for _c in s.chars() { n += 1 }; n }
+fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let out = ""
+    let i = 0u64
+    for c in s.chars() { if i == n { break }; std.text.push_char(mut out,c); i += 1 }
+    out
+}
+fn quoted(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let text = s.replace("\\", "\\\\").replace(quote,"\\$quote").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")
+    "$quote$text$quote"
+}
+fn py_str(v: std.json.Value) -> str {
+    if v.is_str() { return string(v) }
+    if v.is_null() { return "None" }
+    if v.is_bool() { return if truth(v) { "True" } else { "False" } }
+    if v.is_number() { return v.encode() }
+    let object = v.is_object()
+    let out = if object { "{" } else { "[" }
+    let names = keys(v)
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        if object { out.push(quoted(names[i])); out.push(": ") }
+        let child = if object { get(v,names[i]) } else { at(v,i) }
+        out.push(if child.is_str() { quoted(string(child)) } else { py_str(child) })
+    }
+    out.push(if object { "}" } else { "]" })
+    out
+}
+priv fn dump_into(mut out: std.bytes.Bytes,v: std.json.Value) {
+    let options = std.json.PutStrOptions { escape_non_ascii: true, escape_del: true }
+    match v {
+        .Object { keys: names, values } => {
+            out.push_str("{")
+            for i in 0..names.len() {
+                if i > 0 { out.push_str(", ") }
+                std.json.push_str_with(mut out,names.get(i),options)
+                out.push_str(": ")
+                dump_into(mut out,values.get(i))
+            }
+            out.push_str("}")
+        },
+        .List { items } => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                dump_into(mut out,items.get(i))
+            }
+            out.push_str("]")
+        },
+        .Str { value } => std.json.push_str_with(mut out,value,options),
+        _ => out.push_str(v.encode()),
+    }
+}
+fn py_dump(x: std.json.Value) -> str { let out = std.bytes.Bytes.new(); dump_into(mut out,x); out.to_str() ?? "" }
+test "wire JSON preserves member order and escapes scalars" {
+    let x = parse(r#"{"a":1,"b":true,"c":null}"#)
+    put(mut x,"a",js("é"))
+    assert truth(remove(mut x,"b"))
+    assert py_dump(x) == r#"{"a": "\u00e9", "c": null}"#
+}

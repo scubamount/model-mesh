@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+pub const EXCLUSIONS_HOURS: f64 = 168.0
+pub const DISCOVERY_LIMIT: i64 = 10
+priv const EXCLUSIONS_MAX_BYTES: u64 = 20 * 1024 * 1024
+
+@repr(transparent) @derive(Copy)
+priv struct AuditReader { priv raw: u64 }
+
+pub shareable extern service Audit {
+    fn append(path: std.ffi.CStr, backup: std.ffi.CStr, threshold: u64, line: [u8]) -> bool = "mesh_audit_append"
+    fn open(path: std.ffi.CStr, backup: std.ffi.CStr) -> Option<AuditReader> = "mesh_audit_open"
+    fn next(reader: AuditReader, mut out: [u8]) -> u64 = "mesh_audit_next"
+    fn close(reader: AuditReader) = "mesh_audit_close"
+}
+
+priv fn audit_path(cfg: std.json.Value, name: str) -> str needs { Platform, Audit } {
+    let db = field(cfg, "db_path")
+    let expanded = if db.starts_with("~/") {
+        std.path.join(env("HOME"), db[2..db.len()].clone())
+    } else { move db }
+    let dir = std.path.parent(expanded) ?? "."
+    std.path.join(std.path.join(dir, "audit"), "${name}.jsonl")
+}
+
+pub fn audit(cfg: std.json.Value, name: str, record: std.json.Value) needs { Platform, Audit } {
+    let path = audit_path(cfg, name)
+    let limit: u64 = if name == "exclusions" { EXCLUSIONS_MAX_BYTES } else { 0 }
+    let line = py_dump(record)
+    line.push("\n")
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) ?? { log_line("invalid audit path"); return }
+        let backup = std.ffi.CStr.from_str("${path}.1") ?? { log_line("invalid audit path"); return }
+        if !Audit.append(p, backup, limit, line) { log_line("$name audit write failed") }
+    }
+}
+
+priv fn open_audit(cfg: std.json.Value, name: str) -> Option<AuditReader> needs { Platform, Audit } {
+    let path = audit_path(cfg, name)
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) ?? { return .None }
+        if name == "exclusions" {
+            let backup = std.ffi.CStr.from_str("${path}.1") ?? { return .None }
+            return Audit.open(p, backup)
+        }
+        Audit.open(p, c"")
+    }
+}
+
+priv fn next_audit_line(reader: AuditReader, mut buf: Vec<u8>) -> u64 needs { Platform, Audit } {
+    let n = Audit.next(reader, mut buf)
+    if n <= buf.len() { return n }
+    buf = Vec.filled(n, 0)
+    Audit.next(reader, mut buf)
+}
+
+priv fn audit_add(mut counts: std.json.Value, key: str, amount: u64) {
+    let before = if counts.get_view(key) is .Some(value) { value.as_u64() ?? 0 } else { 0 }
+    put(mut counts, key, ju(before.saturating_add(amount)))
+}
+
+pub fn tally(excluded: std.json.Value) -> std.json.Value {
+    let counts = obj()
+    for key in keys(excluded) { audit_add(mut counts, field(excluded, key), 1) }
+    counts
+}
+
+priv fn scoring_record(result: std.json.Value, duration: f64, error: str, ts: f64) -> std.json.Value {
+    let rec = obj()
+    put(mut rec, "ts", jn(ts))
+    put(mut rec, "duration_s", parse(std.text.fmt_f64_fixed_ties_even(duration, 1)))
+    if !error.is_empty() { put(mut rec, "error", js(error)) }
+    let counts = obj()
+    for alias in keys(result) {
+        if result.get_view(alias) is .Some(verdicts) { put(mut counts, alias, tally(verdicts)) }
+    }
+    put(mut rec, "aliases", move counts)
+    rec
+}
+
+pub fn score_audit(result: std.json.Value, duration: f64, error: str) -> std.json.Value needs { Platform, Audit } {
+    scoring_record(result, duration, error, now())
+}
+
+priv fn count_exclusion(mut aliases: std.json.Value, rec: std.json.Value, cutoff: f64) -> bool {
+    let alias = field(rec, "alias")
+    if alias.is_empty() { return false }
+    if num(rec, "ts") < cutoff { return true }
+    let stats = remove(mut aliases, alias)
+    if stats.is_null() {
+        stats = obj()
+        put(mut stats, "requests", ju(0))
+        put(mut stats, "failed", ju(0))
+        for key in ["excluded_by", "failed_excluded_by", "failed_requests_with"] {
+            put(mut stats, key, obj())
+        }
+    }
+    let failed = !truth(get(rec, "ok"))
+    audit_add(mut stats, "requests", 1)
+    if failed { audit_add(mut stats, "failed", 1) }
+    if rec.get_view("excluded_by") is .Some(reasons) {
+        let all = remove(mut stats, "excluded_by")
+        let failures = remove(mut stats, "failed_excluded_by")
+        let requests = remove(mut stats, "failed_requests_with")
+        for reason in keys(reasons) {
+            let n = get(reasons, reason).as_u64() ?? 0
+            audit_add(mut all, reason, n)
+            if failed {
+                audit_add(mut failures, reason, n)
+                audit_add(mut requests, reason, 1)
+            }
+        }
+        put(mut stats, "excluded_by", move all)
+        put(mut stats, "failed_excluded_by", move failures)
+        put(mut stats, "failed_requests_with", move requests)
+    }
+    put(mut aliases, alias, move stats)
+    true
+}
+
+pub fn exclusions(cfg: std.json.Value, hours: f64) -> std.json.Value needs { Platform, Audit } {
+    let cutoff = now() - hours * 3600.0
+    let aliases = obj()
+    let skipped: u64 = 0
+    if open_audit(cfg, "exclusions") is .Some(reader) {
+        defer Audit.close(reader)
+        let buf: Vec<u8> = Vec.filled(4096, 0)
+        loop {
+            let n = next_audit_line(reader, mut buf)
+            if n == 0 { break }
+            let rec = std.json.Value.parse_bytes(buf[0..n]) ?? .Null
+            if !count_exclusion(mut aliases, rec, cutoff) { skipped += 1 }
+        }
+    }
+    let out = obj()
+    put(mut out, "hours", jn(hours))
+    put(mut out, "aliases", move aliases)
+    put(mut out, "skipped_lines", ju(skipped))
+    out
+}
+
+// Python's [-limit:] keeps every line at zero, or drops a prefix for a negative limit.
+priv struct AuditTail {
+    lines: Vec<str>
+    seen: u64 = 0
+    start: u64 = 0
+}
+
+priv fn AuditTail.add(mut tail: AuditTail, line: [u8], limit: i64) {
+    if std.bytes.trim_ascii(line).len() == 0 { return }
+    tail.seen += 1
+    if limit < 0 && tail.seen <= limit.unsigned_abs() { return }
+    let text = std.text.from_utf8_slice(line) ?? ""
+    if limit > 0 && tail.lines.len() == limit.to_u64() {
+        tail.lines[tail.start] = move text
+        tail.start = (tail.start + 1) % tail.lines.len()
+    } else {
+        tail.lines.push(move text)
+    }
+}
+
+priv fn AuditTail.runs(tail: AuditTail) -> std.json.Value {
+    let runs = arr()
+    for i in 0..tail.lines.len() {
+        push(mut runs, parse(tail.lines[(tail.start + i) % tail.lines.len()]))
+    }
+    runs
+}
+
+pub fn discovery_history(cfg: std.json.Value, limit: i64) -> std.json.Value needs { Platform, Audit } {
+    let out = obj()
+    let .Some(reader) = open_audit(cfg, "discovery") else {
+        put(mut out, "runs", arr())
+        put(mut out, "note", js("no discovery has been recorded yet"))
+        return out
+    }
+    defer Audit.close(reader)
+    let tail = AuditTail { lines: [] }
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n = next_audit_line(reader, mut buf)
+        if n == 0 { break }
+        tail.add(buf[0..n], limit)
+    }
+    put(mut out, "runs", tail.runs())
+    out
+}
+
+test "scoring counts repeated verdicts separately per alias and rounds ties evenly" {
+    let result = parse(r#"{"a":{"x":"pass","y":"pass"},"b":{"x":"busy"}}"#)
+    let rec = scoring_record(result, 12.25, "", 1.0)
+    assert num(rec, "duration_s") == 12.2
+    assert get(rec, "error").is_null()
+    assert get(rec, "aliases") == parse(r#"{"a":{"pass":2},"b":{"busy":1}}"#)
+    assert field(scoring_record(obj(), 0.0, "failed", 1.0), "error") == "failed"
+}
+
+test "failure requests count rules once while exclusions count each model" {
+    let aliases = obj()
+    assert !count_exclusion(mut aliases, parse("[]"), 2.0)
+    assert !count_exclusion(mut aliases, obj(), 2.0)
+    assert count_exclusion(mut aliases, parse(r#"{"ts":1,"alias":"a"}"#), 2.0)
+    assert count_exclusion(mut aliases, parse(r#"{"ts":2,"alias":"a","ok":false,"excluded_by":{"r":2}}"#), 2.0)
+    assert count_exclusion(mut aliases, parse(r#"{"ts":3,"alias":"a","ok":true,"excluded_by":{"r":3}}"#), 2.0)
+    let a = get(aliases, "a")
+    assert num(a, "requests") == 2.0
+    assert num(a, "failed") == 1.0
+    assert num(get(a, "excluded_by"), "r") == 5.0
+    assert num(get(a, "failed_excluded_by"), "r") == 2.0
+    assert num(get(a, "failed_requests_with"), "r") == 1.0
+}
+
+test "discovery preserves chronology and signed slice semantics" {
+    let limits: Vec<i64> = [2, 0, -2]
+    let expected = ["[2,3]", "[1,2,3]", "[3]"]
+    for i in 0..limits.len() {
+        let tail = AuditTail { lines: [] }
+        for line in ["1", "2", "3"] { tail.add(line, limits[i]) }
+        assert tail.runs() == parse(expected[i])
+    }
+}

@@ -2,115 +2,121 @@
 namespace mesh
 
 struct Route {
-    attempts: Py, excluded: Py, answer: Py, model: Py,
+    attempts: std.json.Value, excluded: std.json.Value, answer: std.json.Value = .Null, model: str = "", rid: str,
     refused: bool = false, swept: bool = false, reprobed: bool = false,
-    all_reject: bool = true, all_unauthorized: bool = true, auth: bool = false
+    all_reject: bool = true, unauthorized: bool = true, auth: bool = false,
+    status: std.json.Value, skips: std.json.Value, probes: u64 = 0, dials: u64 = 0
 }
-fn Route.add(mut r: Route, a: Attempt) needs { Python } {
-    r.attempts.push(a.record)
+fn Route.add(mut r: Route,move a: Attempt,is_probe: bool) {
+    let status = field(a.record,"status")
+    if status.starts_with("skipped-") { inc(mut r.skips,status) } else {
+        inc(mut r.status,status)
+        r.dials += 1
+        if is_probe { r.probes += 1 }
+    }
+    if is_probe && a.ok { return }
     r.all_reject = r.all_reject && reject(a.code)
-    r.all_unauthorized = r.all_unauthorized && a.code == 401
+    r.unauthorized = r.unauthorized && a.code == 401
     r.auth = r.auth || a.code == 401 || a.code == 403
-    if a.ok {
-        r.answer = a.answer
-        r.model = a.record.get(c"model_id")
-    }
+    if a.ok { r.answer = move a.answer; r.model = field(a.record,"model_id") }
+    push(mut r.attempts,move a.record)
 }
-priv fn wrong_key(r: Route, pool: Py, l: Lane) -> bool needs { Python } {
-    if !r.all_unauthorized || !r.attempts.truth() { return false }
-    for i in 0..pool.len() {
-        if l.ctx.db.call(c"last_success_ts", [pool.at(i), l.op]).truth() { return false }
-    }
+priv fn wrong_key(r: Route,pool: Vec<str>,op: str) -> bool needs { Platform,Store } {
+    if !r.unauthorized || r.attempts.len() == 0 { return false }
+    for id in pool { if last_success_ts(id,op) > 0.0 { return false } }
     true
 }
-priv fn starved(id: Py, left: f64, minimum: Py, phase: std.ffi.CStr) -> Attempt needs { Python } {
-    skip(id, c"skipped-budget", fmt(c"{} budget {:.1f}s below min_useful_dial_s {}s", [text(phase), decimal(left), minimum]))
+priv fn starved(id: str,left: f64,minimum: f64,phase: str) -> Attempt {
+    skip(id,"skipped-budget","$phase budget ${fixed_dec(left,1)}s below min_useful_dial_s ${python_float(minimum)}s")
 }
-priv fn ask(mut r: Route, l: Lane, id: Py, body: Py, request_id: Py, left: f64, sweep: bool) needs { Python } {
-    let minimum = l.ctx.cfg.attr(c"min_useful_dial_s")
+priv fn ask(mut r: Route,cfg: std.json.Value,id: str,body: std.json.Value,op: str,left: f64,sweep: bool) needs { Platform,Store } {
+    let minimum = setting(cfg,"min_useful_dial_s")
     if !sweep && left <= 1.0 {
-        r.add(skip(id, c"skipped-budget", text(c"cascade budget exhausted")))
-    } else if left <= 1.0 || left < minimum.num() {
-        r.add(starved(id, left, minimum, c"remaining"))
+        r.add(skip(id,"skipped-budget","cascade budget exhausted"),false)
+    } else if left <= 1.0 || left < minimum {
+        r.add(starved(id,left,minimum,"remaining"),false)
     } else {
-        let source = if sweep { text(c"sweep") } else { text(c"request") }
-        r.add(dial(l, id, body, source, std.num.min(l.timeout, left), request_id))
+        let source = if sweep { "sweep" } else { "request" }
+        let a = dial(cfg,id,body,op,source,std.num.min(timeout_for(cfg,op,false),left),r.rid)
+        r.add(move a,false)
         if sweep { r.swept = true }
     }
 }
-
-fn route(l: Lane, pool: Py, body: Py) -> Route needs { Python } {
-    let c = l.ctx
-    let r = Route { attempts: Python.list(), excluded: Python.dict(), answer: Python.nothing(), model: Python.nothing() }
-    let messages = c.host.call(c"probe_messages", [l.op])
-    let request_id = c.host.call(c"request_id", [])
-    let deadline = c.mono() + c.cfg.field(c"total_budget_s")
-    let minimum = c.cfg.attr(c"min_useful_dial_s")
-    let names = c.host.call(c"name_order", [pool])
-    let asked = Vec.filled<bool>(pool.len(), false)
-    let order = rank(l, pool, names, asked, r.excluded)
-    let count = std.num.min(order.len(), c.cfg.field(c"max_attempts").to_u64())
+fn route(cfg: std.json.Value,pool: Vec<str>,body: std.json.Value,op: str) -> Route needs { Platform,Store } {
+    let r = Route { attempts:arr(),excluded:obj(),rid:request_id(),status:obj(),skips:obj() }
+    let deadline = mono()+setting(cfg,"total_budget_s")
+    let minimum = setting(cfg,"min_useful_dial_s")
+    let asked = Vec.filled<bool>(pool.len(),false)
+    let order = rank(cfg,pool,op,asked,false,mut r.excluded)
+    let count = std.num.min(order.len(),setting(cfg,"max_attempts").to_u64())
     for i in 0..count {
         let m = order[i]
         asked[m.index] = true
-        let left = deadline - c.mono()
-        ask(mut r, l, m.id, body, request_id, left, false)
-        if !r.answer.none() { return r }
-        if left <= 1.0 || left < minimum.num() { break }
+        let left = deadline-mono()
+        ask(mut r,cfg,m.id,body,op,left,false)
+        if !r.answer.is_null() { return r }
+        if left <= 1.0 || left < minimum { break }
     }
-    r.refused = !l.fixed && r.attempts.truth() && r.all_reject
-    if r.refused || wrong_key(r, pool, l) { return r }
-
-    let box_end = c.mono() + std.num.max(15.0, (deadline - c.mono()) * 0.25)
-    let fresh = Vec.new<Candidate>()
-    let tested: u64 = 0
-    let top = c.cfg.field(c"reprobe_top_n").to_u64()
-    for m in rank(l, pool, names, asked, Python.nothing()) {
-        if tested >= top || deadline - c.mono() <= 1.0 || box_end - c.mono() <= 1.0 { break }
-        if c.db.call(c"breaker_get", [m.id]).get(c"state").eq(c"gone") || c.router.call(c"quota_left", [m.id]).num() > 0.0 { continue }
-        let left = std.num.min(deadline - c.mono(), box_end - c.mono())
-        if left < minimum.num() {
-            r.add(starved(m.id, left, minimum, c"re-probe"))
-            continue
-        }
+    r.refused = !fixed(op) && r.attempts.len() > 0 && r.all_reject
+    if r.refused || wrong_key(r,pool,op) { return r }
+    let box_end = mono()+std.num.max(15.0,(deadline-mono())*0.25)
+    let fresh = Vec.new<u64>()
+    let tested = 0u64
+    let top = setting(cfg,"reprobe_top_n").to_u64()
+    for m in rank(cfg,pool,op,asked,true,mut r.excluded) {
+        if tested >= top || deadline-mono() <= 1.0 || box_end-mono() <= 1.0 { break }
+        if field(breaker_get(m.id),"state") == "gone" || quota_left(m.id) > 0.0 { continue }
+        let left = std.num.min(deadline-mono(),box_end-mono())
+        if left < minimum { r.add(starved(m.id,left,minimum,"re-probe"),true); continue }
         tested += 1
-        let probe = Python.dict()
-        probe.put(c"model", m.id)
-        probe.put(c"messages", messages)
-        probe.put(c"max_tokens", integer(4096))
-        probe.put(c"temperature", integer(0))
-        probe.put(c"stream", Python.boolean(false))
-        let a = dial(l, m.id, probe, text(c"probe"), std.num.min(l.probe_timeout, left), Python.nothing())
-        if a.ok { fresh.push(m) } else {
-            r.add(a)
-            if wrong_key(r, pool, l) { return r }
-        }
+        let a = probe(cfg,m.id,op,std.num.min(timeout_for(cfg,op,true),left),r.rid)
+        if a.ok { fresh.push(m.index) }
+        r.add(move a,true)
+        if wrong_key(r,pool,op) { return r }
     }
-    for m in fresh {
-        asked[m.index] = true
-        ask(mut r, l, m.id, body, request_id, deadline - c.mono(), false)
-        if !r.answer.none() {
-            r.reprobed = true
-            return r
-        }
+    for i in fresh {
+        asked[i] = true
+        ask(mut r,cfg,pool[i],body,op,deadline-mono(),false)
+        if !r.answer.is_null() { r.reprobed = true; return r }
     }
-    if !c.cfg.attr(c"sweep_on_total_miss").truth() { return r }
+    if !truth(get(get(cfg,"router"),"sweep_on_total_miss")) { return r }
     let remaining = Vec.new<u64>()
     for i in count..order.len() { remaining.push(order[i].index) }
-    for i in 0..pool.len() {
-        if r.excluded.call(c"__contains__", [pool.at(i)]).truth() { remaining.push(i) }
-    }
-    let swept: u64 = 0
+    for i in 0..pool.len() { if r.excluded.get_view(pool[i]).is_some() { remaining.push(i) } }
+    let swept = 0u64
     for i in remaining {
-        if swept >= c.cfg.field(c"sweep_max_models").to_u64() { break }
+        if swept >= setting(cfg,"sweep_max_models").to_u64() { break }
         if asked[i] { continue }
-        let id = pool.at(i)
-        let b = c.db.call(c"breaker_get", [id])
-        if b.get(c"state").eq(c"gone") || cooling(c, b) { continue }
-        let left = deadline - c.mono()
-        ask(mut r, l, id, body, request_id, left, true)
-        if !r.answer.none() { return r }
-        if left > 1.0 && left >= minimum.num() { swept += 1 }
+        let id = pool[i]
+        let b = breaker_get(id)
+        if field(b,"state") == "gone" || cooling(b) { continue }
+        let left = deadline-mono()
+        ask(mut r,cfg,id,body,op,left,true)
+        if !r.answer.is_null() { return r }
+        if left > 1.0 && left >= minimum { swept += 1 }
     }
     r
+}
+fn outcome(r: Route,model: str,op: str,pool: u64,elapsed: f64) -> std.json.Value needs { Platform } {
+    let ok = !r.answer.is_null()
+    let reason = if ok { "success" } else if r.skips.get_view("skipped-budget").is_some() { "budget_exhausted" }
+        else if r.dials > 0 { "upstream_attempts_failed" } else if r.skips.len() > 0 { "locally_skipped" } else { "no_attempts" }
+    let out = one("ts",jn(now()))
+    put(mut out,"alias",js(model))
+    put(mut out,"op_class",js(op))
+    put(mut out,"pool",ju(pool))
+    put(mut out,"ranked",ju(pool-r.excluded.len()))
+    put(mut out,"excluded_by",tally(r.excluded))
+    put(mut out,"ok",jb(ok))
+    put(mut out,"attempts",ju(r.attempts.len()))
+    put(mut out,"swept",jb(r.swept))
+    put(mut out,"reprobed",jb(r.reprobed))
+    put(mut out,"request_id",js(r.rid))
+    put(mut out,"elapsed_ms",jn(elapsed))
+    put(mut out,"dial_count",ju(r.dials))
+    put(mut out,"probe_dial_count",ju(r.probes))
+    put(mut out,"skip_counts",r.skips.clone())
+    put(mut out,"status_counts",r.status.clone())
+    put(mut out,"terminal_category",js(reason))
+    out
 }

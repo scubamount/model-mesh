@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+@repr(transparent) @derive(Copy) struct StoreReply { priv raw: u64 }
+
+shareable extern service Store {
+    fn open(path: [u8]) -> bool = "mesh_store_init"
+    fn run(sql: [u8], a: [u8], b: [u8], ts: f64, data: [u8], transaction: bool, mut size: u64) -> Option<StoreReply> = "mesh_store_run"
+    fn take(result: StoreReply, mut bytes: [u8]) = "mesh_store_take"
+}
+
+fn init_store(path: str) -> bool needs { Store, Platform } {
+    if path.starts_with("~/") {
+        let home = env("HOME")
+        if home.is_empty() { return false }
+        home.push(path[1..path.len()].clone())
+        return Store.open(home)
+    }
+    Store.open(path)
+}
+
+priv fn query(sql: str, a: str, b: str, ts: f64, data: str, transaction: bool) -> std.json.Value needs { Store, Platform } {
+    let size = 0u64
+    let .Some(result) = Store.run(sql, a, b, ts, data, transaction, mut size) else {
+        log_line("SQLite operation failed")
+        return .Null
+    }
+    if size == 0 { return .Null }
+    let bytes = Vec.filled(size, move 0u8)
+    Store.take(result, mut bytes)
+    std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
+}
+
+fn live_models(provider: str) -> Vec<str> needs { Store, Platform } {
+    let rows = query("SELECT json_group_array(id) FROM models WHERE eol_at IS NULL AND (?1='' OR provider=?1)", provider, "", 0.0, "", false)
+    let ids = Vec.with_capacity<str>(rows.len())
+    for i in 0..rows.len() { ids.push(move string(at(rows, i))) }
+    ids
+}
+
+fn sync_catalog(provider: str, models: Vec<str>) -> std.json.Value needs { Store, Platform } {
+    // Classify against the old snapshot before moving any models between providers.
+    query("""
+        DELETE FROM catalog;
+        INSERT OR IGNORE INTO catalog(id,change)
+          SELECT j.value, CASE
+            WHEN m.id IS NULL THEN 'new'
+            WHEN m.eol_at IS NOT NULL AND (m.eol_reason='catalog-drop' OR ?3-m.eol_at>=604800) THEN 'returned'
+          END FROM json_each(?2) j LEFT JOIN models m ON m.id=j.value AND m.provider=?1;
+        INSERT INTO catalog(id,change)
+          SELECT id,'eol' FROM models WHERE provider=?1 AND eol_at IS NULL AND id NOT IN (SELECT id FROM catalog);
+        INSERT INTO models(id,provider,first_seen,last_seen)
+          SELECT id,?1,?3,?3 FROM catalog WHERE change='new' ORDER BY id
+          ON CONFLICT(id) DO UPDATE SET provider=?1,last_seen=?3,eol_at=NULL,eol_reason=NULL;
+        UPDATE models SET last_seen=?3 WHERE id IN (SELECT id FROM catalog WHERE change IS NULL);
+        UPDATE models SET last_seen=?3,eol_at=NULL,eol_reason=NULL WHERE id IN (SELECT id FROM catalog WHERE change='returned');
+        UPDATE models SET eol_at=?3,eol_reason='catalog-drop' WHERE id IN (SELECT id FROM catalog WHERE change='eol');
+        DELETE FROM breaker WHERE model_id IN (SELECT id FROM catalog WHERE change='new');
+        INSERT OR REPLACE INTO breaker(model_id,state,cooldown_until,updated_at)
+          SELECT id,CASE change WHEN 'eol' THEN 'gone' ELSE 'healthy' END,
+            CASE change WHEN 'eol' THEN ?3 ELSE 0 END,?3 FROM catalog WHERE change IN ('returned','eol');
+        SELECT json_object('new',json_group_array(id) FILTER (WHERE change='new'),
+                           'eol',json_group_array(id) FILTER (WHERE change='eol'),
+                           'returned',json_group_array(id) FILTER (WHERE change='returned'))
+          FROM (SELECT id,change FROM catalog ORDER BY id);
+        """, provider, std.json.encode(models), now(), "", true)
+}
+
+fn mark_gone(id: str, reason: str) needs { Store, Platform } {
+    let _ = query("""
+        UPDATE models SET eol_at=coalesce(eol_at,?3),eol_reason=?2 WHERE id=?1;
+        INSERT OR REPLACE INTO breaker(model_id,state,cooldown_until,updated_at)
+          SELECT id,'gone',?3,?3 FROM models WHERE id=?1;
+        """, id, reason, now(), "", true)
+}
+
+fn ensure_model(id: str, provider: str) needs { Store, Platform } {
+    let _ = query("INSERT OR IGNORE INTO models(id,provider,first_seen,last_seen) VALUES(?1,?2,?3,?3)", id, provider, now(), "", false)
+}
+
+@derive(Copy) struct Sample { source: view str, status: view str, ms: f64, chars: u64, request_id: view str }
+fn record(id: str, op: str, sample: Sample) needs { Store, Platform } {
+    let Sample { source, status, ms, chars, request_id } = sample
+    let data = arr()
+    push(mut data, .Str(source.to_owned()))
+    push(mut data, .Str(status.to_owned()))
+    if ms < 0.0 { push(mut data, move std.json.Value.Null) } else { push(mut data, move jn(ms)) }
+    if chars == std.u64.MAX { push(mut data, move std.json.Value.Null) } else { push(mut data, move ju(chars)) }
+    push(mut data, .Str(request_id.to_owned()))
+    let _ = query("""
+        INSERT INTO samples(model_id,ts,op_class,source,latency_ms,status,payload_chars,request_id)
+          SELECT id,?3,?2,?4 ->> 0,?4 ->> 2,?4 ->> 1,?4 ->> 3,nullif(?4 ->> 4,'') FROM models WHERE id=?1
+        """, id, op, now(), data.encode(), false)
+}
+
+priv fn breaker_rows(id: str, all: bool) -> std.json.Value needs { Store, Platform } {
+    query("""
+        SELECT json_group_object(model_id,json_object('state',state,'consec_fails',consec_fails,
+            'cooldown_until',cooldown_until,'cooldown_s',cooldown_s)) FROM breaker WHERE ?2='all' OR model_id=?1
+        """, id, if all { "all" } else { "" }, 0.0, "", false)
+}
+
+fn breaker_all() -> std.json.Value needs { Store, Platform } { breaker_rows("", true) }
+
+fn breaker_get(id: str) -> std.json.Value needs { Store, Platform } {
+    let row = get(breaker_rows(id, false), id)
+    if row.is_null() { return parse(r#"{"state":"healthy","consec_fails":0,"cooldown_until":0,"cooldown_s":0}"#) }
+    row
+}
+
+fn breaker_set(id: str, state: str, n: u64, cooldown: f64, until: f64) needs { Store, Platform } {
+    let _ = query("""
+        INSERT OR REPLACE INTO breaker(model_id,state,consec_fails,cooldown_s,cooldown_until,updated_at)
+          VALUES(?1,?2,?4 ->> 0,?4 ->> 1,?4 ->> 2,?3)
+        """, id, state, now(), "[$n,$cooldown,$until]", false)
+}
+
+fn count_failures(id: str, n: u64) needs { Store, Platform } {
+    let _ = query("""
+        INSERT INTO breaker(model_id,consec_fails,updated_at) VALUES(?1,?2,?3)
+          ON CONFLICT(model_id) DO UPDATE SET consec_fails=?2,updated_at=?3
+        """, id, "$n", now(), "", false)
+}
+
+fn end_auth_rests() needs { Store, Platform } {
+    let _ = query("UPDATE breaker SET state='healthy',cooldown_until=0 WHERE state='auth'", "", "", 0.0, "", false)
+}
+
+fn last_sample_ts(id: str, op: str) -> f64 needs { Store, Platform } {
+    number(query("SELECT coalesce(max(ts),0) FROM samples WHERE model_id=?1 AND op_class=?2", id, op, 0.0, "", false))
+}
+
+fn last_success_ts(id: str, op: str) -> f64 needs { Store, Platform } {
+    number(query("SELECT coalesce(max(ts),0) FROM samples WHERE model_id=?1 AND op_class=?2 AND status='ok'", id, op, 0.0, "", false))
+}
+
+fn unrebutted_reject(id: str, op: str) -> str needs { Store, Platform } {
+    string(query("""
+        SELECT CASE WHEN status IN ('http-400','http-413','http-422') AND ?3-ts<604800
+          THEN json_quote(cast(ts AS TEXT)) ELSE 'null' END FROM samples
+          WHERE model_id=?1 AND op_class=?2 ORDER BY ts DESC,id DESC LIMIT 1
+        """, id, op, now(), "", false))
+}
+
+priv fn percentile95(mut times: Vec<f64>) -> f64 {
+    if times.is_empty() { return 30000.0 }
+    times.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    times[std.num.max(1u64, times.len() * 95 / 100) - 1]
+}
+
+priv fn rounded_rate(rate: f64) -> std.json.Value { jn((rate * 1000.0).round_ties_even() / 1000.0) }
+
+priv fn sample_score(id: str, rows: std.json.Value) -> std.json.Value {
+    let n = rows.len()
+    if n == 0 { return .Null }
+    let oks = Vec.with_capacity<f64>(n)
+    let times = Vec.with_capacity<f64>(n)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let row = at(rows, i)
+        let latency = at(row, 0)
+        if latency.is_null() { continue }
+        let ms = number(latency)
+        times.push(ms)
+        if number(at(row, 1)) == 1.0 {
+            oks.push(ms)
+            sum += ms
+        }
+    }
+    let result = obj()
+    put(mut result, "model_id", move js(id))
+    put(mut result, "n", move ju(n))
+    put(mut result, "p95_ms", move jn(percentile95(mut oks)))
+    put(mut result, "p95_all_ms", move jn(percentile95(mut times)))
+    let count = oks.len().to_f64()
+    put(mut result, "success_rate", move rounded_rate(count / n.to_f64()))
+    let jitter: f64 = 1.0
+    let spike_rate: f64 = 1.0
+    if !oks.is_empty() {
+        let median = (oks[oks.len() / 2] + oks[(oks.len() - 1) / 2]) / 2.0
+        let mean = sum / count
+        let squares: f64 = 0.0
+        let spikes: f64 = 0.0
+        for ms in oks {
+            squares += (ms - mean) * (ms - mean)
+            if ms > 3.0 * median { spikes += 1.0 }
+        }
+        if median > 0.0 { jitter = (squares / count).sqrt() / median }
+        spike_rate = spikes / count
+    }
+    put(mut result, "jitter", move rounded_rate(jitter))
+    put(mut result, "spike_rate", move rounded_rate(spike_rate))
+    result
+}
+
+fn score(id: str, op: str) -> std.json.Value needs { Store, Platform } {
+    let rows = query("""
+        SELECT json_group_array(json_array(latency_ms,status='ok')) FROM (
+          SELECT latency_ms,status FROM samples WHERE model_id=?1 AND op_class=?2 AND ts>=?3-86400
+          ORDER BY ts DESC,id DESC LIMIT 20)
+        """, id, op, now(), "", false)
+    sample_score(id, rows)
+}
+
+test "latency statistics exclude failures but retain their cost" {
+    let s = sample_score("m", parse("[[10,1],[10,1],[100,1],[500,0],[null,0]]"))
+    assert num(s, "p95_ms") == 10.0
+    assert num(s, "p95_all_ms") == 100.0
+    assert num(s, "success_rate") == 0.6
+    assert num(s, "spike_rate") == 0.333
+    assert num(s, "jitter") == 4.243
+}
+
+test "missing latency is not a successful response" {
+    let s = sample_score("m", parse("[[null,1],[null,0]]"))
+    assert num(s, "success_rate") == 0.0
+    assert num(s, "p95_all_ms") == 30000.0
+    assert num(s, "p95_ms") == 30000.0
+    assert sample_score("m", arr()).is_null()
+}
+
+test "catalog absences return immediately but explicit removals stay gone" {
+    provide { Store, Platform } {
+        assert init_store(":memory:")
+        let ids = Vec.new<str>()
+        ids.push("a")
+        ids.push("b")
+        let first = sync_catalog("p", ids)
+        assert get(first, "new").len() == 2
+        mark_gone("b", "http-410")
+        mark_gone("absent", "http-404")
+        assert get(breaker_all(), "absent").is_null()
+        let drop = sync_catalog("p", Vec.new<str>())
+        assert string(at(get(drop, "eol"), 0)) == "a"
+        let back = sync_catalog("p", ids)
+        assert string(at(get(back, "returned"), 0)) == "a"
+        assert live_models("p").len() == 1
+        assert field(breaker_get("b"), "state") == "gone"
+        record("absent", "x", source: "probe", status: "ok", ms: 1.0, chars: 1, request_id: "")
+        assert score("absent", "x").is_null()
+        record("a", "x", source: "probe", status: "http-413", ms: 1.0, chars: 1, request_id: "")
+        assert !unrebutted_reject("a", "x").is_empty()
+        record("a", "x", source: "request", status: "ok", ms: 2.0, chars: 1, request_id: "r")
+        assert unrebutted_reject("a", "x").is_empty()
+        assert num(score("a", "x"), "success_rate") == 0.5
+    }
+}
