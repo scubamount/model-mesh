@@ -14,7 +14,7 @@ printf 'listen:\n  port: 18082\nprovider:\n  api_key_env: MESH_TRIAL_KEY\n' > "$
 MESH_HOME="$trial" native/build/model-mesh
 ```
 
-In another terminal, run `curl --noproxy '*' -fsS http://localhost:18082/v1/models`. This lists aliases without contacting a provider. Stop the foreground process with Ctrl-C. The trial has no provider key. For actual routing, set the provider in `config.yaml` and supply the configured key through the environment or a private `.env` in `MESH_HOME`, never as a command argument. The standalone server uses the Python settings, SQLite schema and audit directory. Run only one server on a given port. Building it does not change launchd.
+In another terminal, run `curl --noproxy '*' -fsS http://localhost:18082/v1/models`. This lists aliases without contacting a provider. Stop the foreground process with Ctrl-C. The trial has no provider key. For actual routing, set the provider in `config.yaml` and supply the configured key through the environment or a private `.env` in `MESH_HOME`, never as a command argument. The standalone server uses the Python settings, SQLite schema and audit directory. Run only one server on a given port. Building it does not change launchd. To run it as the login service on macOS, use `MESH_ENGINE=native sh scripts/install-launchd.sh`. `MESH_ENGINE=python` changes back.
 
 ## Measurements
 

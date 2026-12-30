@@ -180,11 +180,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("model-mesh 0.1.1\n")?; return 0 }
         let cfg = config()
         if !field(cfg,"error").is_empty() { log_line(field(cfg,"error")); return 1 }
+        let listen = get(cfg,"listen")
+        let host = field(listen,"host")
+        let port = num(listen,"port").to_u16()
+        if args.len() == 1 && args[0] == "--address" { std.sys.Stdio.write_out("$host:$port\n")?; return 0 }
         if !init_store(field(cfg,"db_path")) { log_line("cannot open mesh database"); return 1 }
         end_auth_rests()
         init_shared()
-        let listen = get(cfg,"listen")
-        let fd = Platform.listen(field(listen,"host"),num(listen,"port").to_u16())
+        let fd = Platform.listen(host,port)
         if fd < 0 { log_line("cannot open mesh listener"); return 1 }
         defer Platform.close(fd)
         let scheduled = truth(get(get(cfg,"scoring"),"enabled"))

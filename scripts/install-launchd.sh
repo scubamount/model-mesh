@@ -9,6 +9,8 @@
 # Variables, all optional:
 #   MESH_LABEL_PREFIX         start of the agents' names (local)
 #   MESH_HOME                 folder for settings, key, results and logs (~/.model-mesh)
+#   MESH_ENGINE               python, or native for the Blood server in native/ (python).
+#                             native needs the blood compiler, but no Python.
 #   MESH_HOST, MESH_PORT      address for a new config.yaml (127.0.0.1, 8002)
 #   MESH_PYTHON               Python for the virtual environment (first 3.12 or newer)
 #   MESH_DISCOVER_INTERVAL_S  seconds between two passes (21600). Keep it well below
@@ -28,23 +30,34 @@ done
 
 ADOPTED_PREFIX=""
 ADOPTED_HOME=""
+ADOPTED_ENGINE=""
 if [ -n "$EXISTING_PLIST" ]; then
   b="$(basename "$EXISTING_PLIST" .model-mesh.plist)"
   ADOPTED_PREFIX="$b"
   # The log is in that folder, so its path names it.
   logline="$(/usr/libexec/PlistBuddy -c 'Print :StandardOutPath' "$EXISTING_PLIST" 2>/dev/null || true)"
   [ -n "$logline" ] && ADOPTED_HOME="$(dirname "$logline")"
+  # An update must not put the Python server back in the place of a native one.
+  case "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$EXISTING_PLIST" 2>/dev/null || true)" in
+    */native/build/model-mesh) ADOPTED_ENGINE=native ;;
+  esac
 fi
 
 MESH_LABEL_PREFIX="${MESH_LABEL_PREFIX:-${ADOPTED_PREFIX:-local}}"
 MESH_HOME="${MESH_HOME:-${ADOPTED_HOME:-$HOME/.model-mesh}}"
+MESH_ENGINE="${MESH_ENGINE:-${ADOPTED_ENGINE:-python}}"
 MESH_HOST="${MESH_HOST:-127.0.0.1}"
 MESH_PORT="${MESH_PORT:-8002}"
 MESH_DISCOVER_INTERVAL_S="${MESH_DISCOVER_INTERVAL_S:-21600}"
 
 LABEL_DAEMON="$MESH_LABEL_PREFIX.model-mesh"
 LABEL_DISCOVER="$MESH_LABEL_PREFIX.model-mesh-discover"
-PY="$REPO_DIR/.venv/bin/python"
+
+case "$MESH_ENGINE" in
+  python) SERVER="$REPO_DIR/.venv/bin/model-mesh" ;;
+  native) SERVER="$REPO_DIR/native/build/model-mesh" ;;
+  *) echo "MESH_ENGINE is python or native, not $MESH_ENGINE" >&2; exit 1 ;;
+esac
 
 if [ -n "$EXISTING_PLIST" ]; then
   echo "adopting existing install: $LABEL_DAEMON (state: $MESH_HOME)"
@@ -54,22 +67,30 @@ fi
 
 mkdir -p "$MESH_HOME" "$PLIST_DIR"
 
-# A virtual environment, with the first Python that is new enough.
-if [ ! -x "$PY" ]; then
-  BOOTSTRAP_PY="${MESH_PYTHON:-}"
-  if [ -z "$BOOTSTRAP_PY" ]; then
-    for c in python3.15 python3.14 python3.13 python3.12 python3; do
-      if command -v "$c" >/dev/null 2>&1; then BOOTSTRAP_PY="$(command -v "$c")"; break; fi
-    done
+if [ "$MESH_ENGINE" = native ]; then
+  command -v blood >/dev/null 2>&1 || { echo "MESH_ENGINE=native needs the blood compiler on the PATH" >&2; exit 1; }
+  mkdir -p "$REPO_DIR/native/build"
+  # Build beside the old file: macOS stops a server whose own file changes.
+  (cd "$REPO_DIR/native" && blood build mesh.main -o build/model-mesh.new)
+  mv -f "$SERVER.new" "$SERVER"
+else
+  # A virtual environment, with the first Python that is new enough.
+  if [ ! -x "$REPO_DIR/.venv/bin/python" ]; then
+    BOOTSTRAP_PY="${MESH_PYTHON:-}"
+    if [ -z "$BOOTSTRAP_PY" ]; then
+      for c in python3.15 python3.14 python3.13 python3.12 python3; do
+        if command -v "$c" >/dev/null 2>&1; then BOOTSTRAP_PY="$(command -v "$c")"; break; fi
+      done
+    fi
+    [ -n "$BOOTSTRAP_PY" ] || { echo "no python3.12+ found; set MESH_PYTHON" >&2; exit 1; }
+    "$BOOTSTRAP_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' || {
+      echo "$BOOTSTRAP_PY is older than 3.12; set MESH_PYTHON" >&2; exit 1; }
+    echo "making a virtual environment with $BOOTSTRAP_PY"
+    env -u PYTHONPATH "$BOOTSTRAP_PY" -m venv "$REPO_DIR/.venv"
   fi
-  [ -n "$BOOTSTRAP_PY" ] || { echo "no python3.12+ found; set MESH_PYTHON" >&2; exit 1; }
-  "$BOOTSTRAP_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' || {
-    echo "$BOOTSTRAP_PY is older than 3.12; set MESH_PYTHON" >&2; exit 1; }
-  echo "making a virtual environment with $BOOTSTRAP_PY"
-  env -u PYTHONPATH "$BOOTSTRAP_PY" -m venv "$REPO_DIR/.venv"
+  # Each time, since the code may be newer than the environment.
+  "$REPO_DIR/.venv/bin/pip" -q install -e "$REPO_DIR"
 fi
-# Each time, since the code may be newer than the environment.
-"$REPO_DIR/.venv/bin/pip" -q install -e "$REPO_DIR"
 
 # The address is in the settings and nowhere else. An existing file stays as it is.
 if [ ! -f "$MESH_HOME/config.yaml" ]; then
@@ -80,14 +101,13 @@ else
 fi
 
 # The pass has to call the address that the server really uses.
-EFFECTIVE="$(MESH_HOME="$MESH_HOME" "$PY" -c 'from model_mesh.config import load_config
-c = load_config()["listen"]
-print("%s:%s" % (c["host"], c["port"]))')"
+EFFECTIVE="$(MESH_HOME="$MESH_HOME" "$SERVER" --address)"
 
 # In XML, & and < in the name of a folder need another form.
 xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g'; }
 XML_REPO="$(xml "$REPO_DIR")"
 XML_HOME="$(xml "$MESH_HOME")"
+XML_SERVER="$(xml "$SERVER")"
 
 # The server
 cat > "$PLIST_DIR/$LABEL_DAEMON.plist" <<EOF
@@ -96,7 +116,7 @@ cat > "$PLIST_DIR/$LABEL_DAEMON.plist" <<EOF
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL_DAEMON</string>
   <key>ProgramArguments</key><array>
-    <string>$XML_REPO/.venv/bin/model-mesh</string>
+    <string>$XML_SERVER</string>
   </array>
   <key>EnvironmentVariables</key><dict>
     <key>MESH_HOME</key><string>$XML_HOME</string>
@@ -139,6 +159,6 @@ launchctl load "$PLIST_DIR/$LABEL_DAEMON.plist"
 launchctl unload "$PLIST_DIR/$LABEL_DISCOVER.plist" 2>/dev/null || true
 launchctl load "$PLIST_DIR/$LABEL_DISCOVER.plist"
 
-echo "model-mesh loaded on $EFFECTIVE (labels: $LABEL_DAEMON, $LABEL_DISCOVER)"
+echo "model-mesh ($MESH_ENGINE) loaded on $EFFECTIVE (labels: $LABEL_DAEMON, $LABEL_DISCOVER)"
 echo "discovery runs every $((MESH_DISCOVER_INTERVAL_S / 3600))h"
 echo "Verify: curl -s http://$EFFECTIVE/health"
