@@ -107,6 +107,34 @@ priv layer Routes(cfg: view std.json.Value): http.ConnHandler needs { Platform,S
         http.write_response(mut tx,move res,date,close,if req.head.method == .Head { .HeadOnly } else { .Full })
     }
 }
+// The HTTP parser rejects an empty authority before dispatch. The reference
+// treats it as an unnamed local host, and sends malformed brackets to its page gate.
+priv fn prepare_host(mut conn: http.Conn) {
+    if conn.head_checked() || conn.at >= conn.rx.len() { return }
+    let scan = conn.scan
+    let start = conn.at
+    let end = http.scan_head(conn.rx.view_of()[start..conn.rx.len()],mut scan) ?? 0
+    if end == 0 { return }
+    let bytes = conn.rx.view_of()
+    let line = start
+    while line < start+end {
+        let stop = std.bytes.find_byte(bytes,line,start+end,13)
+        if stop >= line+5 && std.bytes.eq_ignore_ascii_case(bytes,line,line+5,"host:") {
+            let .Ok(raw) = try std.text.from_utf8_slice(bytes[line+5..stop]) else { return }
+            let host = raw.trim_view()
+            let authority = if host.is_empty() { " localhost" }
+                else if host.starts_with("[") && !host.contains("]") { " invalid.host" }
+                else { return }
+            let replacement = std.bytes.Bytes.new()
+            replacement.push_bytes(bytes[0..line+5])
+            replacement.push_str(authority)
+            replacement.push_bytes(bytes[stop..bytes.len])
+            conn.rx = move replacement
+            return
+        }
+        line = stop+2
+    }
+}
 priv fn connection(fd: i32) needs { Platform,http.ConnHandler } {
     defer Platform.close(fd)
     let policy = http.Config { max_body:std.u32.MAX.to_u64() }
@@ -120,7 +148,9 @@ priv fn connection(fd: i32) needs { Platform,http.ConnHandler } {
             conn.rx.push_bytes(buf.view_of()[0..n])
         }
         let stamp = std.time.Timestamp { ns:(now()*1000000000.0).to_i64() }
-        http.received_handler_service(mut conn,policy,http.Now { ms:(mono()*1000.0).to_u64(),date:http.date_header(stamp) })
+        let date = http.date_header(stamp)
+        prepare_host(mut conn)
+        http.received_handler_service(mut conn,policy,http.Now { ms:(mono()*1000.0).to_u64(),date })
         buffered = false
         if !conn.tx.is_empty() {
             let n = conn.tx.len()

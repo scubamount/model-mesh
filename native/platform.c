@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -56,30 +57,60 @@ void mesh_take(void *p, size_t n) {
     free(output.p);
     output = (struct buffer){0};
 }
-void mesh_read(const char *p, size_t n, bool variable) {
+bool mesh_read(const char *p, size_t n, bool variable) {
     char *name = strndup(p, n);
-    if (!name) return;
+    if (!name) return false;
+    bool ok = true;
     if (variable) {
         char *s = getenv(name);
-        if (s) append(s, 1, strlen(s), NULL);
+        if (s) ok = append(s, 1, strlen(s), NULL) == strlen(s);
     } else {
-        FILE *f = fopen(name, "rb");
-        if (f) {
-            char buf[8192];
-            size_t len;
-            while ((len = fread(buf, 1, sizeof buf, f))) append(buf, 1, len, NULL);
-            fclose(f);
+        struct stat st;
+        if (stat(name, &st)) {
+            ok = errno == ENOENT;
+        } else if (S_ISREG(st.st_mode)) {
+            FILE *f = fopen(name, "rb");
+            ok = f != NULL;
+            if (f) {
+                char buf[8192];
+                size_t len;
+                while ((len = fread(buf, 1, sizeof buf, f))) {
+                    if (append(buf, 1, len, NULL) != len) { ok = false; break; }
+                }
+                if (ferror(f)) ok = false;
+                fclose(f);
+            }
         }
     }
     free(name);
+    if (!ok) mesh_take(NULL, 0);
+    return ok;
+}
+static _Thread_local char *phrase;
+void mesh_reason(void) {
+    if (phrase) append(phrase, 1, strlen(phrase), NULL);
+    free(phrase);
+    phrase = NULL;
 }
 static size_t header(char *s, size_t size, size_t count, void *ptr) {
     size_t n = size * count;
+    if (n >= 9 && !memcmp(s, "HTTP/", 5)) {
+        const char *end = s + n, *p = memchr(s, ' ', n);
+        if (p) {
+            while (p < end && *p == ' ') ++p;
+            while (p < end && *p >= '0' && *p <= '9') ++p;
+            while (p < end && *p == ' ') ++p;
+            while (end > p && strchr(" \r\n", end[-1])) --end;
+            free(phrase);
+            phrase = strndup(p, end - p);
+        }
+    }
     if (n > 12 && !strncasecmp(s, "Retry-After:", 12)) {
         char *value = strndup(s + 12, n - 12), *end;
         if (!value) return 0;
         double seconds = strtod(value, &end);
-        if (end == value || *end && !strchr(" \t\r\n", *end)) {
+        while (*end && strchr(" \t\r\n", *end)) ++end;
+        if (end == value || *end) {
             time_t date = curl_getdate(value, NULL);
             seconds = date == -1 ? NAN : difftime(date, time(NULL));
         }
@@ -98,10 +129,14 @@ uint64_t mesh_fetch(const char *url, size_t u, const char *key, size_t k,
     if (!address || asprintf(&auth, "Authorization: Bearer %.*s", (int)k, k ? key : "") < 0) goto done;
     headers = curl_slist_append(NULL, auth);
     if (!headers) goto done;
-    if (n) {
-        struct curl_slist *next = curl_slist_append(headers, "Content-Type: application/json");
+    const char *fields[] = {"Accept:", "Accept-Encoding: identity", "Connection: close",
+                            "Expect:", n ? "Content-Type: application/json" : NULL};
+    for (int i = 0; i < 5 && fields[i]; ++i) {
+        struct curl_slist *next = curl_slist_append(headers, fields[i]);
         if (!next) goto done;
         headers = next;
+    }
+    if (n) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)n);
     }
@@ -120,8 +155,28 @@ uint64_t mesh_fetch(const char *url, size_t u, const char *key, size_t k,
         bool local = error == CURLE_COULDNT_RESOLVE_HOST || error == CURLE_COULDNT_RESOLVE_PROXY ||
             reason == EHOSTUNREACH || reason == ENETUNREACH || reason == ENETDOWN || reason == EHOSTDOWN;
         if (code < 300) code = local ? 0 : 598;
+        char partial[160];
+        const char *msg = curl_easy_strerror(error);
+        if (error == CURLE_OPERATION_TIMEDOUT) {
+            msg = "TimeoutError: timed out";
+        } else if (error == CURLE_COULDNT_CONNECT && reason == ECONNREFUSED) {
+            snprintf(partial, sizeof partial, "URLError: <urlopen error [Errno %ld] %s>", reason, strerror((int)reason));
+            msg = partial;
+        } else if (error == CURLE_GOT_NOTHING) {
+            msg = "RemoteDisconnected: Remote end closed connection without response";
+        } else if (error == CURLE_PARTIAL_FILE) {
+            curl_off_t expected = -1;
+            curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected);
+            if (expected > (curl_off_t)output.len) {
+                snprintf(partial, sizeof partial, "IncompleteRead: IncompleteRead(%zu bytes read, %lld more expected)",
+                         output.len, (long long)expected - (long long)output.len);
+                msg = partial;
+            } else {
+                // read1 reports bytes from the unfinished chunk, not previous chunks.
+                msg = "IncompleteRead: IncompleteRead(0 bytes read)";
+            }
+        }
         output.len = 0;
-        const char *msg = error == CURLE_OPERATION_TIMEDOUT ? "TimeoutError: timed out" : curl_easy_strerror(error);
         append((char *)msg, 1, strlen(msg), NULL);
     }
 done:
@@ -154,13 +209,29 @@ int32_t mesh_listen(const char *p, size_t n, uint16_t port) {
     return fd;
 }
 int32_t mesh_accept(int32_t fd) {
-    int peer;
-    do peer = accept(fd, NULL, NULL); while (peer < 0 && errno == EINTR);
-    if (peer >= 0) {
-        struct timeval idle = {.tv_sec = 5};
-        setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof idle);
+    // Only the listener calls this. Workers close their sockets before returning,
+    // so they can release descriptors even while the listener is backing off.
+    static double next_warning;
+    for (;;) {
+        int peer = accept(fd, NULL, NULL);
+        if (peer >= 0) {
+            struct timeval idle = {.tv_sec = 5};
+            setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof idle);
+            return peer;
+        }
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err == EBADF || err == EINVAL || err == ENOTSOCK) {
+            fprintf(stderr, "listener failed: %s (errno %d)\n", strerror(err), err);
+            return -1;
+        }
+        double t = mesh_clock(true);
+        if (t >= next_warning) {
+            fprintf(stderr, "accept failed: %s (errno %d); retrying\n", strerror(err), err);
+            next_warning = t + 5.0;
+        }
+        mesh_sleep(0.1);
     }
-    return peer;
 }
 void mesh_close(int32_t fd) { close(fd); }
 uint64_t mesh_recv(int32_t fd, void *p, size_t n) {

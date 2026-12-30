@@ -162,7 +162,13 @@ priv fn state_dir() -> str needs { Platform } {
 
 fn config() -> std.json.Value needs { Platform } {
     let state = state_dir()
-    load_settings(state, read_file(std.path.join(state, "config.yaml")))
+    if !Platform.read(std.path.join(state,"config.yaml"),false) {
+        return settings_error("cannot read config.yaml")
+    }
+    let size = Platform.size()
+    let text = take_text()
+    if size > 0 && text.is_empty() { return settings_error("invalid UTF-8 in config.yaml") }
+    load_settings(state, text)
 }
 
 priv fn file_key(text: str, variable: str) -> str {
