@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Replay local HTTP traffic against both servers, or time a batch through each."""
+"""Replay local HTTP traffic against Python, the extension and the standalone server."""
 
 import argparse
 import asyncio
@@ -25,7 +25,14 @@ REQUEST = {
     "model": "auto/chat",
     "messages": [{"role": "user", "content": "Say hello."}],
 }
-ENGINES = {"python": "model_mesh.app", "blood": "native.serve"}
+NATIVE = Path(
+    os.environ.get("MESH_NATIVE_BIN", ROOT / "native/build/model-mesh")
+).resolve()
+ENGINES = {
+    "python": [sys.executable, "-B", "-m", "model_mesh.app"],
+    "blood": [sys.executable, "-B", "-m", "native.serve"],
+    "native": [str(NATIVE)],
+}
 DEMO = ["demo/atlas-120b", "demo/birch-70b", "demo/cedar-31b", "demo/dune-8b"]
 
 
@@ -167,7 +174,7 @@ async def request(port, body=REQUEST, path=CHAT, extra="", mode=""):
 
 
 @asynccontextmanager
-async def mesh(engine, provider, options=None):
+async def mesh(engine, provider, options=None, *, fd_limit=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -184,11 +191,21 @@ async def mesh(engine, provider, options=None):
         }
         (home / "config.yaml").write_bytes(encode(config))
         log = home / "log"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
-        env.update(MESH_HOME=tmp, DEMO_KEY="fixture-key", NO_PROXY="127.0.0.1")
+        env = {"HOME": tmp, "MESH_HOME": tmp, "NO_PROXY": "*"}
+        (home / ".env").write_text("DEMO_KEY=fixture-key\n")
+        command = ENGINES[engine]
+        if fd_limit is not None:
+            command = [
+                "/bin/sh",
+                "-c",
+                'ulimit -n "$1" && shift && exec "$@"',
+                "mesh",
+                str(fd_limit),
+                *command,
+            ]
         with log.open("wb") as f:
             child = subprocess.Popen(
-                [sys.executable, "-B", "-m", ENGINES[engine]],
+                command,
                 cwd=ROOT,
                 env=env,
                 stdout=f,
@@ -219,6 +236,29 @@ async def mesh(engine, provider, options=None):
                     child.kill()
                     child.wait()
                     raise
+
+
+async def descriptor_recovery():
+    async with provider() as p, mesh("native", p, fd_limit=24) as (port, child, home):
+        clients = []
+        log = home / "log"
+        try:
+            async with asyncio.timeout(4):
+                for _ in range(60):
+                    clients.append(await asyncio.open_connection("localhost", port))
+                while "accept failed:" not in log.read_text():
+                    assert child.poll() is None, f"listener exited: {child.returncode}"
+                    await asyncio.sleep(0.02)
+                await asyncio.sleep(0.25)
+                text = log.read_text()
+                assert text.count("accept failed:") == 1 and "retrying" in text, text
+        finally:
+            for _, writer in clients:
+                writer.close()
+        async with asyncio.timeout(4):
+            line, _, _ = await request(port, None, "/v1/models")
+            assert " 200 " in line, line
+        print("descriptor limit 24: recovered after 60 idle connections")
 
 
 def rss(child):
@@ -308,7 +348,7 @@ def normalized(reply):
     if reply is None:
         return None
     status, pairs, body = reply
-    headers = dict(pairs)
+    headers = {name.lower(): value for name, value in pairs}
     assert len(pairs) == len(headers) and int(headers["content-length"]) == len(body)
     assert parsedate_to_datetime(headers["date"]).tzinfo is not None
     assert b"fixture-key" not in body
@@ -322,13 +362,28 @@ def normalized(reply):
         body = re.sub(rb'"latency_ms":[0-9.+e-]+', b'"latency_ms":0', body)
         headers["content-length"] = str(len(body))
     headers["date"] = "<date>"
-    return status, list(headers.items()), body
+    # Server identity is implementation-specific. Compare all application headers.
+    if "server" in headers:
+        assert headers.pop("server") == "uvicorn"
+    return status, headers, body
 
 
-def evidence(home):
+def upstream(call):
+    line, pairs, raw = call
+    headers = {k.lower(): v for k, v in pairs}
+    assert len(headers) == len(pairs)
+    if raw:
+        assert int(headers["content-length"]) == len(raw)
+    if "user-agent" in headers:
+        assert headers.pop("user-agent").startswith("Python-urllib/")
+    return line, headers, raw
+
+
+def evidence(home, *, concurrent=False):
     with sqlite3.connect(home / "mesh.db") as db:
         samples = db.execute(
-            "select model_id, op_class, source, status, payload_chars, request_id "
+            "select id, model_id, op_class, source, status, payload_chars, "
+            "ts > 0, latency_ms >= 0, request_id "
             "from samples order by rowid"
         ).fetchall()
         groups = {}
@@ -337,7 +392,12 @@ def evidence(home):
             for row in samples
         ]
         breaker = db.execute(
-            "select model_id, state, consec_fails, cooldown_s from breaker order by model_id"
+            "select model_id, state, consec_fails, cooldown_s, updated_at > 0, "
+            "cooldown_until > 0 from breaker order by model_id"
+        ).fetchall()
+        models = db.execute(
+            "select id, provider, first_seen > 0, last_seen >= first_seen, "
+            "eol_at > 0, eol_reason from models order by id"
         ).fetchall()
     audit = home / "audit" / "exclusions.jsonl"
     rows = []
@@ -345,7 +405,19 @@ def evidence(home):
         for line in audit.read_text().splitlines():
             record = json.loads(line)
             assert record.pop("ts") > 0
+            assert record.pop("elapsed_ms") >= 0
+            rid = record["request_id"]
+            assert re.fullmatch("[0-9a-f]{32}", rid)
+            record["request_id"] = groups.setdefault(rid, len(groups))
             rows.append(record)
+    assert len({r["request_id"] for r in rows}) == len(rows)
+    assert {r[-1] for r in samples if r[-1] is not None} <= {
+        r["request_id"] for r in rows
+    }
+    if concurrent:
+        # Identical simultaneous requests can finish writing the audit in any order.
+        rows.sort(key=lambda row: row["request_id"])
+        assert len(rows) == len(samples) == 129
     log = (home / "log").read_text()
     assert "fixture-key" not in log, log
     messages = [
@@ -363,7 +435,7 @@ def evidence(home):
             )
         )
     ]
-    return samples, breaker, rows, messages
+    return samples, breaker, models, rows, messages
 
 
 def cases():
@@ -439,18 +511,45 @@ async def replay(p, engine, options, traffic):
             path = "/health" if body is None else CHAT
             extra = "Origin: https://example.org\r\n" if mode == "origin" else ""
             before = len(p.calls)
+            if mode == "rotate":
+                (home / ".env").write_text("DEMO_KEY=changed-fixture\n")
+            if mode == "concurrent":
+                replies = await asyncio.gather(
+                    *(request(port, body) for _ in range(128))
+                )
+                assert len(p.calls) == before + 128
+                assert all(" 200 " in reply[0] for reply in replies)
+                results.extend(map(normalized, replies))
+                continue
+            if mode == "recovered":
+                await asyncio.sleep(0.3)
             reply = await request(port, body, path, extra, mode)
+            if mode == "drained":
+                assert " 503 " in reply[0] and b"skipped-budget" in reply[2], reply
+                assert (
+                    sum(line.startswith("POST ") for line, _, _ in p.calls[before:])
+                    == 1
+                )
+            if mode == "resting":
+                assert " 503 " in reply[0] and len(p.calls) == before
+            if mode == "recovered":
+                assert " 200 " in reply[0] and len(p.calls) == before + 1
+            if mode == "rotate":
+                assert len(p.calls) > before
+                for _, pairs, _ in p.calls[before:]:
+                    assert dict(pairs)["Authorization"] == "Bearer changed-fixture"
             if mode == "cut":
                 assert len(p.calls) == before
             if mode == "abandon":
                 assert len(p.calls) == before + 1
             results.append(normalized(reply))
-        transcript = list(p.calls)
+        transcript = [upstream(call) for call in p.calls]
         assert all(b'"stream_options"' not in raw for _, _, raw in transcript)
-        return results, transcript, evidence(home)
+        concurrent = any(mode == "concurrent" for _, mode in traffic)
+        return results, transcript, evidence(home, concurrent=concurrent)
 
 
-async def compare():
+async def compare(engines):
     async with provider() as p:
         # Record the actual request made by the public example, not a retyped fixture.
         sys.path.insert(0, str(ROOT))
@@ -492,6 +591,26 @@ async def compare():
                 ],
             ),
             ({"total_budget_s": 0.5}, [(REQUEST, ""), (None, "")]),
+            ({"total_budget_s": 0}, [(REQUEST, ""), (None, "")]),
+            (
+                {
+                    "total_budget_s": 1.2,
+                    "min_useful_dial_s": 0.1,
+                    "request_timeout_s": 0.35,
+                    "reprobe_top_n": 0,
+                },
+                [({**REQUEST, "case": "timeout"}, "drained")],
+            ),
+            (
+                {"breaker_threshold": 1, "breaker_cooldown_s": 0.2, "reprobe_top_n": 0},
+                [
+                    ({**REQUEST, "case": 503}, ""),
+                    (REQUEST, "resting"),
+                    (REQUEST, "recovered"),
+                ],
+            ),
+            ({}, [(REQUEST, ""), (REQUEST, "concurrent")]),
+            ({}, [({**REQUEST, "case": 401}, ""), (REQUEST, "rotate"), (None, "")]),
         ]
         aliases = {
             f"seed-{i:02}": {"include": [f"SEED-{i:02}/*"], "exclude": ["tiny"]}
@@ -508,12 +627,25 @@ async def compare():
         )
         for options, traffic in runs:
             old = await replay(p, "python", options, traffic)
-            new = await replay(p, "blood", options, traffic)
-            for kind, a, b in zip(("reply", "provider", "state"), old, new):
-                assert len(a) == len(b), (kind, len(a), len(b))
-                for i, (x, y) in enumerate(zip(a, b)):
-                    assert x == y, (kind, i, str(x)[:1000], str(y)[:1000])
-            count += len(traffic)
+            for engine in engines:
+                new = await replay(p, engine, options, traffic)
+                for kind, a, b in zip(
+                    (
+                        "reply",
+                        "provider",
+                        "samples",
+                        "breaker",
+                        "models",
+                        "audit",
+                        "messages",
+                    ),
+                    (*old[:2], *old[2]),
+                    (*new[:2], *new[2]),
+                ):
+                    assert len(a) == len(b), (engine, kind, len(a), len(b))
+                    for i, (x, y) in enumerate(zip(a, b)):
+                        assert x == y, (engine, kind, i, str(x)[:1000], str(y)[:1000])
+            count += len(old[0])
             calls += len(old[1])
         print(
             f"{count} requests including 80 seeded bodies and 16 seeded pools, "
@@ -525,6 +657,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--times", action="store_true")
+    parser.add_argument("--engine", choices=("blood", "native"), action="append")
     parser.add_argument(
         "--width",
         type=int,
@@ -536,4 +669,7 @@ if __name__ == "__main__":
         widths = [args.width] if args.width is not None else [0, 1, 16, 128]
         asyncio.run(times(["python"] if args.baseline else list(ENGINES), widths))
     else:
-        asyncio.run(compare())
+        engines = args.engine or ["blood", "native"]
+        if "native" in engines:
+            asyncio.run(descriptor_recovery())
+        asyncio.run(compare(engines))
