@@ -128,6 +128,21 @@ priv fn load_settings(state: str, text: str) -> std.json.Value {
         let .Some(value) = cfg.get_view(section) else { return settings_error("missing $section") }
         if !value.is_object() { return settings_error("$section must be a mapping") }
     }
+    let listen = remove(mut cfg, "listen")
+    let .Str(host) = get(listen, "host") else { return settings_error("listen.host must be text") }
+    if host.contains("\0") { return settings_error("listen.host contains a null byte") }
+    let port = get(listen, "port")
+    let invalid = "listen.port must be a number from 0 to 65535"
+    let n = if port is .Str(text) {
+        let parsed = std.num.parse_i64(text.trim()) catch { _ => { return settings_error(invalid) } }
+        parsed.to_f64()
+    } else {
+        let .Some(value) = port.as_f64() else { return settings_error(invalid) }
+        value
+    }
+    if n <= -1.0 || n >= 65536.0 { return settings_error(invalid) }
+    put(mut listen, "port", ju(n.to_i64().to_u64()))
+    put(mut cfg, "listen", move listen)
     let aliases = remove(mut cfg, "aliases")
     for k in keys(aliases) {
         let .Some(alias) = aliases.get_view(k) else { continue }
@@ -222,6 +237,24 @@ test "nested YAML overrides preserve siblings and null disables one alias" {
     assert !matches_alias(retained, "custom")
     assert matches_alias(retained, "reasoning")
     assert !matches_alias(get(aliases, "auto/reflect"), "reasoning")
+}
+
+test "quoted listen ports keep the configured number and default host" {
+    let cfg = load_settings("", "listen:\n  port: \"18002\"\n")
+    let listen = get(cfg, "listen")
+    assert num(listen, "port") == 18002.0
+    assert field(listen, "host") == field(get(default_settings(""), "listen"), "host")
+    let wildcard = load_settings("", "listen:\n  host: \"\"\n")
+    assert get(get(wildcard, "listen"), "host").as_str() is .Some(host) && host.is_empty()
+}
+
+test "invalid listen settings identify the offending field" {
+    for value in ["false", "42", "null", "[]"] {
+        assert field(load_settings("", "listen:\n  host: $value\n"), "error").contains("listen.host")
+    }
+    for value in ["invalid", "'12x'", "-1", "65536", "null", "false", "[]"] {
+        assert field(load_settings("", "listen:\n  port: $value\n"), "error").contains("listen.port")
+    }
 }
 
 test "broken settings do not silently select defaults" {
