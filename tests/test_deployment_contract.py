@@ -167,6 +167,59 @@ def test_a_native_service_stays_native_after_an_update(tmp_path):
     assert install() == first
 
 
+def test_failed_native_preflight_keeps_the_installed_server(tmp_path):
+    for folder in ("scripts", "native/build", "tools", "state"):
+        (tmp_path / folder).mkdir(parents=True)
+    installer = tmp_path / "scripts" / INSTALLER.name
+    shutil.copy(INSTALLER, installer)
+    server = tmp_path / "native/build/model-mesh"
+    server.write_text("#!/bin/sh\nexit 0\n")
+    server.chmod(0o755)
+    (tmp_path / "state/config.yaml").write_text("listen:\n  port: invalid\n")
+    compiler = tmp_path / "tools/blood"
+    compiler.write_text(
+        '#!/bin/sh\nprintf \'#!/bin/sh\\nexit 42\\n\' > "$4" && chmod +x "$4"\n'
+    )
+    compiler.chmod(0o755)
+    launchctl = tmp_path / "tools/launchctl"
+    launchctl.write_text("#!/bin/sh\nexit 99\n")
+    launchctl.chmod(0o755)
+    result = subprocess.run(
+        ["sh", installer],
+        capture_output=True,
+        env={
+            "HOME": str(tmp_path),
+            "PATH": f"{tmp_path}/tools:/usr/bin:/bin",
+            "MESH_HOME": str(tmp_path / "state"),
+            "MESH_ENGINE": "native",
+        },
+    )
+    assert result.returncode == 42
+    assert subprocess.run([server]).returncode == 0
+
+
+def test_existing_python_service_stays_python(tmp_path):
+    for folder in ("scripts", ".venv/bin", "Library/LaunchAgents"):
+        (tmp_path / folder).mkdir(parents=True)
+    installer = tmp_path / "scripts" / INSTALLER.name
+    shutil.copy(INSTALLER, installer)
+    tools = tmp_path / ".venv/bin"
+    server = tools / "model-mesh"
+    for name in ("python", "pip", "launchctl", server.name):
+        tool = tools / name
+        tool.write_text("#!/bin/sh\necho :18002\n")
+        tool.chmod(0o755)
+    agent = tmp_path / "Library/LaunchAgents/local.model-mesh.plist"
+    agent.write_bytes(plistlib.dumps({"ProgramArguments": [str(server)]}))
+    subprocess.run(
+        ["sh", installer],
+        check=True,
+        capture_output=True,
+        env={"HOME": str(tmp_path), "PATH": f"{tools}:/usr/bin:/bin"},
+    )
+    assert plistlib.loads(agent.read_bytes())["ProgramArguments"] == [str(server)]
+
+
 def test_discovery_job_survives_boot_ordering():
     """At login the job usually starts before the server listens, so it has to try again."""
     text = INSTALLER.read_text()

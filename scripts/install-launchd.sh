@@ -72,7 +72,6 @@ if [ "$MESH_ENGINE" = native ]; then
   mkdir -p "$REPO_DIR/native/build"
   # Build beside the old file: macOS stops a server whose own file changes.
   (cd "$REPO_DIR/native" && blood build mesh.main -o build/model-mesh.new)
-  mv -f "$SERVER.new" "$SERVER"
 else
   # A virtual environment, with the first Python that is new enough.
   if [ ! -x "$REPO_DIR/.venv/bin/python" ]; then
@@ -101,7 +100,12 @@ else
 fi
 
 # The pass has to call the address that the server really uses.
-EFFECTIVE="$(MESH_HOME="$MESH_HOME" "$SERVER" --address)"
+if [ "$MESH_ENGINE" = native ]; then
+  EFFECTIVE="$(MESH_HOME="$MESH_HOME" "$SERVER.new" --address)"
+  mv -f "$SERVER.new" "$SERVER"
+else
+  EFFECTIVE="$(MESH_HOME="$MESH_HOME" "$SERVER" --address)"
+fi
 
 # In XML, & and < in the name of a folder need another form.
 xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g'; }
