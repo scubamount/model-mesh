@@ -98,6 +98,25 @@ def test_when_every_model_fails_the_error_names_each_try(provider):
     assert {t["detail"] for t in r.json()["models_tried"]} == {"overloaded"}
 
 
+@pytest.mark.parametrize("field", ["error", "detail"])
+def test_nested_provider_errors_hide_the_key_before_quoting(
+    provider, tmp_path, caplog, field
+):
+    key = r"fixture\secret"
+    A.ROUTER._api_key = lambda: key
+    error = {field: {key: [{"message": f"refused {key}"}]}}
+    provider.models = {model: (503, error) for model in MODELS}
+    response = _ask()
+    assert response.status_code == 503
+    expected = "{'<key>': [{'message': 'refused <key>'}]}"
+    assert {t["detail"] for t in response.json()["models_tried"]} == {expected}
+    assert "fixture" not in response.text
+    native_log = tmp_path / "server.log"
+    log = native_log.read_text() if native_log.exists() else caplog.text
+    assert expected in log
+    assert "fixture" not in log
+
+
 def test_a_request_that_every_model_refuses_costs_no_model_its_place(provider):
     """A 400 for all of them is the caller's mistake. It must not keep the
     models out of the next chat."""

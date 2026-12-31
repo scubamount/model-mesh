@@ -26,14 +26,14 @@ priv fn failed(cfg: std.json.Value,id: str,hung: bool) needs { Platform,Store } 
     let why = if state == "recovering" { "failed recovery probe; doubled cooldown" } else { "threshold=$threshold" }
     log_line("breaker-transition model=$id $state->down consec=$count cooldown_s=${fixed_dec(cd,0)} ($why)")
 }
-priv fn content(msg: std.json.Value) -> str {
-    if msg.get_view("content") is .Some(v) { return py_str(v) }
+priv fn content(msg: std.json.Value,key: str) -> str {
+    if msg.get_view("content") is .Some(v) { return diagnostic_str(v,key) }
     "None"
 }
 priv fn log_bad(id: str,op: str,source: str,chars: u64,why: str,key: str,body: std.json.Value,payload: std.json.Value) needs { Platform } {
     let messages = get(body,"messages")
-    let system = clip(quoted(hide(key,content(at(messages,0)))),200)
-    let user = hide(key,content(at(messages,std.num.max(1u64,messages.len())-1)))
+    let system = clip(quoted(content(at(messages,0),key)),200)
+    let user = content(at(messages,std.num.max(1u64,messages.len())-1),key)
     let remaining = char_count(user)
     let tail = ""
     for c in user.chars() { if remaining <= 300 { std.text.push_char(mut tail,c) }; remaining -= 1 }
@@ -89,7 +89,7 @@ fn dial(cfg: std.json.Value,id: str,body: std.json.Value,op: str,source: str,gra
         return attempt(id,"ok",ms,"",code,move res.payload)
     }
     let status = "http-$code"
-    let raw = if res.payload.get_view("error") is .Some(v) { py_str(v) } else if res.payload.get_view("detail") is .Some(v) { py_str(v) } else { "" }
+    let raw = if res.payload.get_view("error") is .Some(v) { diagnostic_str(v,key) } else if res.payload.get_view("detail") is .Some(v) { diagnostic_str(v,key) } else { "" }
     let detail = clip(hide(key,raw),200)
     let logged = if detail.is_empty() { "(empty)" } else { detail.clone() }
     if code == 404 || code == 410 {

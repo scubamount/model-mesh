@@ -22,7 +22,7 @@ from model_mesh.opclass import (
 )
 from model_mesh.index import SCORE_RECENT_N, SCORE_WINDOW_S
 from model_mesh.quality import _PARAM_RE, _SIZE_WORDS, DEFAULT_TIER
-from model_mesh.router import Attempt, RouteResult, hide_key, logger
+from model_mesh.router import Attempt, RouteResult, diagnostic_text, hide_key, logger
 from .build import _mesh
 
 
@@ -128,14 +128,16 @@ class Host:
 
     @staticmethod
     def detail(key, payload):
-        return hide_key(key, str(payload.get("error", payload.get("detail", ""))))[:200]
+        return diagnostic_text(key, payload.get("error", payload.get("detail", "")))[
+            :200
+        ]
 
     @staticmethod
     def fidelity_fields(body, key, payload):
         messages = body["messages"] or [{}]
         return (
-            hide_key(key, str(messages[0].get("content"))),
-            hide_key(key, str(messages[-1].get("content")))[-300:],
+            diagnostic_text(key, messages[0].get("content")),
+            diagnostic_text(key, messages[-1].get("content"))[-300:],
             hide_key(key, parse_content(payload) or ""),
         )
 

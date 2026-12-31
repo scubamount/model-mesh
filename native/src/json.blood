@@ -96,22 +96,38 @@ fn quoted(s: str) -> str {
     let text = s.replace("\\", "\\\\").replace(quote,"\\$quote").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")
     "$quote$text$quote"
 }
-fn py_str(v: std.json.Value) -> str {
-    if v.is_str() { return string(v) }
-    if v.is_null() { return "None" }
-    if v.is_bool() { return if truth(v) { "True" } else { "False" } }
-    if v.is_number() { return v.encode() }
-    let object = v.is_object()
-    let out = if object { "{" } else { "[" }
-    let names = keys(v)
-    for i in 0..v.len() {
-        if i > 0 { out.push(", ") }
-        if object { out.push(quoted(names[i])); out.push(": ") }
-        let child = if object { get(v,names[i]) } else { at(v,i) }
-        out.push(if child.is_str() { quoted(string(child)) } else { py_str(child) })
+fn py_str(v: std.json.Value) -> str { diagnostic_str(v, "") }
+fn diagnostic_str(v: std.json.Value, key: str) -> str {
+    match v {
+        .Str(text) => hide(key,text),
+        .Null => "None",
+        .Bool(value) => if value { "True" } else { "False" },
+        .Object { keys: names, values } => {
+            let out = "{"
+            for i in 0..names.len() {
+                if i > 0 { out.push(", ") }
+                out.push(quoted(hide(key,names[i])))
+                out.push(": ")
+                out.push(diagnostic_repr(values[i],key))
+            }
+            out.push("}")
+            out
+        },
+        .List(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(diagnostic_repr(items[i],key))
+            }
+            out.push("]")
+            out
+        },
+        _ => v.encode(),
     }
-    out.push(if object { "}" } else { "]" })
-    out
+}
+priv fn diagnostic_repr(v: std.json.Value,key: str) -> str {
+    if v is .Str(text) { return quoted(hide(key,text)) }
+    diagnostic_str(v,key)
 }
 priv fn dump_into(mut out: std.bytes.Bytes,v: std.json.Value) {
     let options = std.json.PutStrOptions { escape_non_ascii: true, escape_del: true }
