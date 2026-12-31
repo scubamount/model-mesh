@@ -1,64 +1,104 @@
 // SPDX-License-Identifier: Apache-2.0
 namespace mesh
 
-// Objects belong to the current request. No handle crosses a request boundary.
-@repr(transparent) @derive(Copy) struct Py { priv raw: u64 }
-extern service Python {
-    fn mark() -> u64 = "mesh_mark"
-    fn release(mark: u64) = "mesh_release"
-    fn call(obj: Py, name: std.ffi.CStr, args: [Py]) -> Py = "mesh_call"
-    fn attr(obj: Py, name: std.ffi.CStr) -> Py = "mesh_attr"
-    fn set_attr(obj: Py, name: std.ffi.CStr, value: Py) = "mesh_set_attr"
-    fn get(obj: Py, name: std.ffi.CStr) -> Py = "mesh_get"
-    fn at(obj: Py, index: u64) -> Py = "mesh_at"
-    fn len(obj: Py) -> u64 = "mesh_len"
-    fn truth(obj: Py) -> bool = "mesh_truth"
-    fn is_none(obj: Py) -> bool = "mesh_is_none"
-    fn is_dict(obj: Py) -> bool = "mesh_is_dict"
-    fn is_list(obj: Py) -> bool = "mesh_is_list"
-    fn eq(obj: Py, name: std.ffi.CStr) -> bool = "mesh_eq"
-    fn number(obj: Py) -> f64 = "mesh_number"
-    fn decimal(value: f64) -> Py = "mesh_decimal"
-    fn integer(value: u64) -> Py = "mesh_integer"
-    fn boolean(value: bool) -> Py = "mesh_boolean"
-    fn string(value: std.ffi.CStr) -> Py = "mesh_string"
-    fn nothing() -> Py = "mesh_none"
-    fn dict() -> Py = "mesh_dict"
-    fn list() -> Py = "mesh_list"
-    fn put(obj: Py, key: Py, value: Py) = "mesh_put"
-    fn append(obj: Py, value: Py) = "mesh_append"
+shareable extern service Platform {
+    fn set_shared(id: u64) = "mesh_set_shared"
+    fn lock() -> u64 = "mesh_lock"
+    fn acquire(i: u64) -> bool = "mesh_try"
+    fn unlock(i: u64) = "mesh_unlock"
+    fn clock(monotonic: bool) -> f64 = "mesh_clock"
+    fn sleep(sec: f64) = "mesh_sleep"
+    fn random(mut bytes: [u8]) = "mesh_random"
+    fn log(bytes: [u8]) = "mesh_log"
+    fn read(name: [u8], variable: bool) -> bool = "mesh_read"
+    fn size() -> u64 = "mesh_size"
+    fn reason() = "mesh_reason"
+    fn take(mut bytes: [u8]) = "mesh_take"
+    fn fetch(url: [u8], key: [u8], body: [u8], seconds: f64, mut retry: f64) -> u64 = "mesh_fetch"
+    fn listen(host: [u8], port: u16) -> i32 = "mesh_listen"
+    fn accept(fd: i32) -> i32 = "mesh_accept"
+    fn close(fd: i32) = "mesh_close"
+    fn recv(fd: i32, mut buf: [u8]) -> u64 = "mesh_recv"
+    fn send(fd: i32, bytes: [u8]) -> bool = "mesh_send"
 }
-fn Py.call(obj: Py, name: std.ffi.CStr, args: [Py]) -> Py needs { Python } { Python.call(obj, name, args) }
-fn Py.attr(obj: Py, name: std.ffi.CStr) -> Py needs { Python } { Python.attr(obj, name) }
-fn Py.get(obj: Py, name: std.ffi.CStr) -> Py needs { Python } { Python.get(obj, name) }
-fn Py.at(obj: Py, index: u64) -> Py needs { Python } { Python.at(obj, index) }
-fn Py.len(obj: Py) -> u64 needs { Python } { Python.len(obj) }
-fn Py.truth(obj: Py) -> bool needs { Python } { Python.truth(obj) }
-fn Py.none(obj: Py) -> bool needs { Python } { Python.is_none(obj) }
-fn Py.eq(obj: Py, value: std.ffi.CStr) -> bool needs { Python } { Python.eq(obj, value) }
-fn Py.num(obj: Py) -> f64 needs { Python } { Python.number(obj) }
-fn Py.field(obj: Py, name: std.ffi.CStr) -> f64 needs { Python } { obj.attr(name).num() }
-fn Py.put(obj: Py, name: std.ffi.CStr, value: Py) needs { Python } { Python.put(obj, text(name), value) }
-fn Py.push(obj: Py, value: Py) needs { Python } { Python.append(obj, value) }
-fn text(value: std.ffi.CStr) -> Py needs { Python } { Python.string(value) }
-fn integer(value: u64) -> Py needs { Python } { Python.integer(value) }
-fn decimal(value: f64) -> Py needs { Python } { Python.decimal(value) }
-fn fmt(pattern: std.ffi.CStr, args: [Py]) -> Py needs { Python } { text(pattern).call(c"format", args) }
-
-@derive(Copy) struct Context { host: Py, router: Py, cfg: Py, db: Py }
-fn context(host: Py) -> Context needs { Python } {
-    let router = host.attr(c"router")
-    Context { host, router, cfg: router.attr(c"cfg"), db: router.attr(c"index") }
+fn now() -> f64 needs { Platform } { Platform.clock(false) }
+fn mono() -> f64 needs { Platform } { Platform.clock(true) }
+fn log_line(message: str) needs { Platform } { Platform.log(message) }
+fn sleep_s(delay: f64) needs { Platform } { if delay > 0.0 { Platform.sleep(delay) } }
+fn take_text() -> str needs { Platform } {
+    let buf = Vec.filled<u8>(Platform.size(),0)
+    Platform.take(mut buf)
+    std.text.from_utf8(buf) ?? ""
 }
-@derive(Copy) struct Lane {
-    ctx: Context, op: Py, fixed: bool, timeout: f64, probe_timeout: f64, ceiling: f64
+fn env(name: str) -> str needs { Platform } { let _ = Platform.read(name,true); take_text() }
+fn read_file(path: str) -> str needs { Platform } { let _ = Platform.read(path,false); take_text() }
+fn request_id() -> str needs { Platform } {
+    let b: [u8;16] = [0;16]
+    Platform.random(mut b)
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let out = ""
+    for byte in b { std.text.push_hex_u64(mut out,byte.to_u64(),2) }
+    out
 }
-fn lane(ctx: Context, op: Py) -> Lane needs { Python } {
-    let timeout = ctx.cfg.call(c"request_timeout_for", [op]).num()
-    let probe_timeout = ctx.cfg.call(c"probe_timeout_for", [op]).num()
-    let ceiling = std.num.min(std.num.max(ctx.cfg.field(c"max_p95_ms_for_eligibility"),
-        timeout * 1000.0 * (75.0 / 90.0)), ctx.cfg.field(c"total_budget_s") * 500.0)
-    Lane { ctx, op, fixed: ctx.host.call(c"fixed", [op]).truth(), timeout, probe_timeout, ceiling }
+fn hide(key: str, text: str) -> str { if key.is_empty() { text.clone() } else { text.replace(key,"<key>") } }
+fn provider(cfg: std.json.Value) -> str { field(get(cfg,"provider"),"name") }
+fn operation(alias: std.json.Value) -> str { get(alias,"op_class").as_str() ?? "chat" }
+fn setting(cfg: std.json.Value,k: str) -> f64 {
+    if cfg.get_view("router") is .Some(router) { return num(router,k) }
+    0.0
 }
-fn Context.now(ctx: Context) -> f64 needs { Python } { ctx.host.call(c"time", []).num() }
-fn Context.mono(ctx: Context) -> f64 needs { Python } { ctx.host.call(c"monotonic", []).num() }
+fn timeout_for(cfg: std.json.Value,op: str,probe: bool) -> f64 {
+    let name = if probe { "probe_timeout_s" } else { "request_timeout_s" }
+    let .Some(router) = cfg.get_view("router") else { return 0.0 }
+    if router.get_view("${name}_by_op_class") is .Some(overrides) {
+        if overrides.get_view(op) is .Some(x) { return number(x) }
+    }
+    num(router,name)
+}
+fn ceiling(cfg: std.json.Value,op: str) -> f64 {
+    std.num.min(std.num.max(setting(cfg,"max_p95_ms_for_eligibility"),timeout_for(cfg,op,false)*1000.0*(75.0/90.0)),setting(cfg,"total_budget_s")*500.0)
+}
+struct Upstream { code: u64, payload: std.json.Value, retry: f64 = -1.0, network_fault: bool = false, error: str = "", reason: str = "" }
+fn fetch(cfg: std.json.Value,key: str,body: str,timeout: f64) -> Upstream needs { Platform } {
+    let base = field(get(cfg,"provider"),"base_url")
+    while base.ends_with("/") { base = base[0..base.len()-1].clone() }
+    let url = if body.is_empty() { "$base/models" } else { "$base/chat/completions" }
+    let retry = -1.0
+    let code = Platform.fetch(url,key,body,timeout,mut retry)
+    let raw = take_text()
+    Platform.reason()
+    let phrase = hide(key,take_text().trim())
+    if code == 0 || code == 598 {
+        let why = if code == 0 { "local network fault, model not reached: URLError: $raw" } else { raw.clone() }
+        return Upstream { code: if code == 0 { 599 } else { 598 }, payload: one("error",js(hide(key,why))), network_fault: code == 0, error: "URLError" }
+    }
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(mut_payload) = move parsed else {
+        if code < 300 { return Upstream { code: 599, payload: one("error",js("malformed upstream body")),error:"JSONDecodeError" } }
+        return Upstream { code, payload: one("error",js("HTTP Error $code: $phrase")), retry, error:"HTTPError", reason:move phrase }
+    }
+    let payload = if mut_payload.is_object() { move mut_payload } else { one("error",move mut_payload) }
+    Upstream { code, payload: move payload, retry, error: if code >= 300 { "HTTPError" } else { "" }, reason:move phrase }
+}
+struct Catalog { models: Vec<str>, error: str = "", detail: str = "" }
+fn catalog(cfg: std.json.Value,timeout: f64) -> Catalog needs { Platform } {
+    let (key,error) = resolve_key(cfg)
+    let models = Vec.new<str>()
+    if !error.is_empty() { return Catalog { models: move models,error:"ValueError",detail:move error } }
+    let res = fetch(cfg,key,"",timeout)
+    if !res.error.is_empty() {
+        let detail = if res.error == "HTTPError" { "HTTP Error ${res.code}: ${res.reason}" } else { field(res.payload,"error") }
+        return Catalog { models:move models,error:res.error.clone(),detail:move detail }
+    }
+    let data = get(res.payload,"data")
+    let seen = Set.new<str>()
+    for i in 0..data.len() {
+        let item = at(data,i)
+        if item.get_view("id").is_none() { return Catalog { models:move models,error:"KeyError",detail:"'id'" } }
+        let id = field(item,"id")
+        if seen.insert(id.clone()) { models.push(move id) }
+    }
+    models.sort()
+    Catalog { models:move models }
+}

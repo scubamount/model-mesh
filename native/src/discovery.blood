@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+priv fn verdict(cfg: std.json.Value,id: str,op: str) -> (str,str) needs { Platform,Store } {
+    let a = probe(cfg,id,op,timeout_for(cfg,op,true),"")
+    if a.ok { return ("pass","") }
+    let status = field(a.record,"status")
+    let detail = clip(field(a.record,"detail"),120)
+    if a.code == 404 || a.code == 410 { return ("unusable","not servable ($status)") }
+    if status == "fidelity-fail" { return ("rejected","fidelity: $detail") }
+    if reject(a.code) { return ("rejected","$status: $detail") }
+    ("busy","$status: $detail")
+}
+priv fn largest(cfg: std.json.Value,alias: std.json.Value,n: std.json.Value) -> Vec<str> needs { Platform,Store } {
+    let ids = candidates(cfg,alias)
+    ids.sort_by { a,b =>
+        let ta = tier(cfg,a)
+        let tb = tier(cfg,b)
+        if ta == tb { a.cmp(b) } else { tb.cmp(ta) }
+    }
+    if !n.is_null() { while ids.len() > number(n).to_u64() { let _ = ids.pop() ?? "" } }
+    ids
+}
+priv struct Wanted { id: str, ops: Vec<str>, ts: f64 }
+priv fn wanted(cfg: std.json.Value,top: std.json.Value) -> Vec<Wanted> needs { Platform,Store } {
+    let aliases = get(cfg,"aliases")
+    let cutoff = now()-86400.0*0.8
+    let all = Vec.new<Wanted>()
+    let known = Map.new<str,u64>()
+    let dormant = Set.new<str>()
+    for name in keys(aliases) {
+        let alias = get(aliases,name)
+        let op = operation(alias)
+        for id in largest(cfg,alias,top) {
+            let ts = last_sample_ts(id,op)
+            if ts > cutoff { continue }
+            let worked = last_success_ts(id,op)
+            let recent = now()-604800.0
+            if ts > recent && worked <= recent {
+                if dormant.insert(id.clone()) { log_line("[mesh-discover] DORMANT $id (no success in the last days, not probed)") }
+                continue
+            }
+            let index = known.get(id) ?? all.len()
+            if index == all.len() {
+                known.insert(id.clone(),index)
+                all.push(Wanted { id:id.clone(),ops:Vec.new<str>(),ts })
+            }
+            if !all[index].ops.contains(op) { all[index].ops.push(op.clone()) }
+            all[index].ts = std.num.min(ts,all[index].ts)
+        }
+    }
+    all.sort_by { a,b => if a.ts < b.ts { .Less } else if a.ts > b.ts { .Greater } else { a.id.cmp(b.id) } }
+    all
+}
+priv fn discover(cfg: std.json.Value,list: Vec<str>) -> std.json.Value needs { Platform,Store } {
+    let report = sync_catalog(provider(cfg),list)
+    for key in ["new","eol","returned"] {
+        let ids = get(report,key)
+        for i in 0..ids.len() {
+            let id = string(at(ids,i))
+            let message = match key { "new" => "NEW  $id", "eol" => "EOL  $id (catalog-drop)", _ => "BACK $id (reappeared after EOL)" }
+            log_line("[mesh-discover] $message")
+        }
+    }
+    let settings = get(cfg,"discovery")
+    let jobs = wanted(cfg,get(settings,"probe_top_n"))
+    let budget = get(settings,"max_probes_per_pass").as_u64() ?? jobs.len()
+    let probed = obj()
+    let unusable = arr()
+    let deferred = arr()
+    let rejected = arr()
+    for job in jobs {
+        let id = job.id
+        if budget == 0 { log_line("[mesh-discover] probe budget exhausted, $id deferred to next pass"); break }
+        budget -= 1
+        let results = obj()
+        for op in job.ops {
+            let (status,detail) = verdict(cfg,id,op)
+            put(mut results,op,js(status))
+            let suffix = if detail.is_empty() { "" } else { " ($detail)" }
+            log_line("[mesh-discover] PROBE $id [$op] -> $status$suffix")
+            if status == "unusable" { mark_gone(id,"http-404"); push(mut unusable,js(id)); break }
+            if status == "busy" { push(mut deferred,js(id)) }
+            if status == "rejected" { push(mut rejected,js(id)) }
+        }
+        put(mut probed,id,move results)
+    }
+    put(mut report,"probed",move probed)
+    put(mut report,"unusable",move unusable)
+    put(mut report,"deferred_busy",move deferred)
+    put(mut report,"rejected",move rejected)
+    report
+}
+priv fn busy() -> http.Response { reply(429,one("status",js("already running"))) }
+fn discovery_pass(cfg: std.json.Value) -> http.Response needs { Platform,Store,Audit } {
+    if !Platform.acquire(1) { return busy() }
+    defer Platform.unlock(1)
+    let start = now()
+    let list = catalog(cfg,30.0)
+    let ok = list.error.is_empty()
+    let report = if ok { discover(cfg,list.models) } else { obj() }
+    let rec = one("ts",jn(start))
+    put(mut rec,"ok",jb(ok))
+    put(mut rec,"duration_s",jn(((now()-start)*10.0).round_ties_even()/10.0))
+    if ok {
+        for key in ["new","eol","returned","probed"] { put(mut rec,key,get(report,key)) }
+    } else { put(mut rec,"error",js("${list.error}: ${list.detail}")) }
+    audit(cfg,"discovery",rec)
+    if !ok { return http.Response { status:500,headers:"",content_type:"text/plain; charset=utf-8",body:.Text("Internal Server Error") } }
+    reply(200,report)
+}
+fn scoring_pass(cfg: std.json.Value,scheduled: bool) -> http.Response needs { Platform,Store,Audit } {
+    let options = get(cfg,"scoring")
+    if !truth(get(options,"enabled")) { return reply(409,one("error",js("scoring disabled (config: scoring.enabled)"))) }
+    if !Platform.acquire(2) { return busy() }
+    defer Platform.unlock(2)
+    let started = now()
+    let result = obj()
+    let aliases = get(cfg,"aliases")
+    let top = get(options,"probe_top_n")
+    for name in keys(aliases) {
+        let alias = get(aliases,name)
+        let op = operation(alias)
+        let scores = obj()
+        for id in largest(cfg,alias,top) {
+            let (status,_detail) = verdict(cfg,id,op)
+            put(mut scores,id,js(status))
+        }
+        log_line("score-pass alias=$name op_class=$op verdicts=${py_str(scores)}")
+        put(mut result,name,move scores)
+    }
+    if scheduled { audit(cfg,"scoring",score_audit(result,now()-started,"")) }
+    let out = one("scored",move result)
+    put(mut out,"at",jn(now()))
+    reply(200,out)
+}

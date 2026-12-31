@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+pub fn fixed(op: str) -> bool {
+    match op {
+        "retain" | "consolidation" | "reflect" | "evolve" => true,
+        _ => false,
+    }
+}
+
+priv fn probe_message(role: str, move content: str) -> std.json.Value {
+    let message = obj()
+    put(mut message, "role", js(role))
+    put(mut message, "content", .Str(move content))
+    message
+}
+
+priv fn padded_probe(body: str, pad: u64, json: bool) -> str {
+    let out = std.text.Builder.with_capacity(pad + 2)
+    out.push_str(body)
+    out.push_str(if json { "\n" } else { "\n\n" })
+    // The separator is outside the character budget. All probe text is ASCII.
+    let limit = out.len() + pad - body.len()
+    let i: u64 = 0
+    while true {
+        let chunk = if json {
+            let sep = if i == 0 { "" } else { " " }
+            "$sep{\"text\":\"The user prefers a table next to the window. (observation $i)\",\"context\":\"conversation between agent and user\"}"
+        } else {
+            match i % 3 {
+                0 => "The library opens at nine now, so that people who work in the town can bring back their books before the first train leaves. ",
+                1 => "The reading room upstairs has twelve tables, and the two next to the window are always the first ones to fill up. ",
+                _ => "Every Tuesday the staff counts the books that came back, repairs the ones with loose pages and puts the others on the shelf. ",
+            }
+        }
+        if out.len() + chunk.len() > limit { break }
+        out.push_str(chunk)
+        i += 1
+    }
+    out.finish()
+}
+
+pub fn probe_messages(op: str) -> std.json.Value {
+    let messages = arr()
+    let (system, body, pad): (str, str, u64) = match op {
+        "retain" => (
+            r#"Extract atomic facts from the user text. Respond with ONLY a JSON object of the form {"facts": ["fact1", "fact2"]}. No prose, no markdown."#,
+            "The library opens at nine and its reading room is upstairs.", 13000),
+        "consolidation" => (
+            r#"You are a memory consolidation system. Synthesize the new facts into observations, merging with existing observations when appropriate. Respond with ONLY a JSON object of the form {"creates": [], "updates": [], "deletes": []}. An empty envelope is valid when there is nothing to merge. No prose, no markdown."#,
+            r#"{"facts": [{"text": "The user moved the meeting to Tuesday.", "context": "conversation between agent and user"}], "observations": []}"#, 33000),
+        "reflect" => (
+            "You answer questions from the supplied memories. Reply in plain prose, grounded in what you were given. No JSON required.",
+            "Memories: the library opens at nine; its reading room is upstairs; the user works in the mornings.\nQuestion: when and where can the user read?", 32000),
+        "evolve" => (
+            r#"You follow the provided skill instructions to complete a task. Respond with ONLY a JSON object of the form {"facts": ["step1", "step2"]} listing the steps you would take. No prose, no markdown."#,
+            "Skill: check that a server works before you send it requests.\nTask: the server has just started again. What do you do?", 400),
+        _ => ("", "Reply with one short sentence: are you ready?", 0),
+    }
+    if pad > 0 {
+        push(mut messages, probe_message("system", move system))
+        push(mut messages, probe_message("user", padded_probe(body, pad, op == "consolidation")))
+    } else {
+        push(mut messages, probe_message("user", move body))
+    }
+    messages
+}
+
+priv fn valid_message(message: std.json.Value) -> bool {
+    if !message.is_object() { return false }
+    if message.get_view("content") is .Some(content) {
+        if !content.is_null() && !content.is_str() { return false }
+    }
+    if message.get_view("tool_calls") is .Some(calls) {
+        if !truth(calls) { return true }
+        let .List(items) = calls else { return false }
+        for call in items.view_of() { if !call.is_object() { return false } }
+    }
+    true
+}
+
+priv fn has_tool_call(message: std.json.Value) -> bool {
+    let .Some(calls) = message.get_view("tool_calls") else { return false }
+    let .List(items) = calls else { return false }
+    for call in items.view_of() {
+        if call.get_view("function") is .Some(f) {
+            if truth(f) {
+                if !f.is_object() { return false }
+                continue
+            }
+        }
+        let .Some(custom) = call.get_view("custom") else { return false }
+        if !custom.is_object() { return false }
+    }
+    items.len() > 0
+}
+
+priv fn answer_space(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || (c >= 28 && c <= 31)
+}
+
+priv fn stripped(text: str) -> view str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let ch = std.text.decode_char(text, start)
+        if !answer_space(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let pos = std.text.char_start_before(text, end)
+        if !answer_space(std.text.decode_char(text, pos).c) { break }
+        end = pos
+    }
+    text[start..end]
+}
+
+priv fn unfenced(text: str) -> view str {
+    if !text.starts_with("```") { return text }
+    let start = (text.find("\n") ?? 2) + 1
+    let inner = stripped(text[start..text.len()])
+    if inner.ends_with("```") { stripped(inner[0..inner.len() - 3]) } else { inner }
+}
+
+priv fn caller_schema(body: std.json.Value) -> Option<view std.json.Value> {
+    let .Some(rf) = body.get_view("response_format") else { return .None }
+    if field(rf, "type") != "json_schema" { return .None }
+    let .Some(wrapper) = rf.get_view("json_schema") else { return .None }
+    let .Some(schema) = wrapper.get_view("schema") else { return .None }
+    if schema.is_object() { .Some(schema) } else { .None }
+}
+
+priv fn matches_type(value: std.json.Value, name: str) -> bool {
+    match name {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_str(),
+        "boolean" => value.is_bool(),
+        "number" => value.is_number(),
+        "integer" => {
+            let .Number(n) = value else { return false }
+            !n.text.contains(".") && !n.text.contains("e") && !n.text.contains("E")
+        },
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+// An unhashable type name breaks the caller's schema, not the answer.
+priv fn accepts_type(value: std.json.Value, declared: std.json.Value) -> Option<bool> {
+    if declared is .List(names) {
+        for name in names.view_of() {
+            if name.is_array() || name.is_object() { return .None }
+            let .Str(label) = name else { return .Some(true) }
+            if matches_type(value, label) { return .Some(true) }
+        }
+        return .Some(false)
+    }
+    if declared.is_object() { return .None }
+    if declared is .Str(label) { return .Some(matches_type(value, label)) }
+    .Some(true)
+}
+
+// Python membership compares object contents, not key order, and booleans as 0 or 1.
+priv fn enum_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if (a.is_number() || a.is_bool()) && (b.is_number() || b.is_bool()) {
+        let left = if a.is_bool() { if truth(a) { 1.0 } else { 0.0 } } else { number(a) }
+        let right = if b.is_bool() { if truth(b) { 1.0 } else { 0.0 } } else { number(b) }
+        return left == right
+    }
+    if a is .Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(other) = b.get_view(keys[i]) else { return false }
+            if !enum_equal(values[i], other) { return false }
+        }
+        return true
+    }
+    if a is .List(items) {
+        if !b.is_array() || a.len() != b.len() { return false }
+        for i in 0..items.len() {
+            let .Some(other) = b.at_view(i) else { return false }
+            if !enum_equal(items[i], other) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn in_enum(value: std.json.Value, options: std.json.Value) -> Option<bool> {
+    if options is .List(items) {
+        for item in items.view_of() { if enum_equal(value, item) { return .Some(true) } }
+        return .Some(false)
+    }
+    if options.is_object() {
+        if value.is_array() || value.is_object() { return .None }
+        return .Some(value.is_str() && options.get_view(string(value)).is_some())
+    }
+    if options is .Str(text) {
+        if value is .Str(part) { return .Some(text.contains(part)) }
+    }
+    .None
+}
+
+priv fn check_schema(parsed: std.json.Value, schema: std.json.Value) -> str {
+    if schema.get_view("type") is .Some(top) {
+        let .Some(ok) = accepts_type(parsed, top) else { return "" }
+        if !ok { return "schema: top-level is not ${py_str(top)}" }
+    }
+    if !parsed.is_object() { return "" }
+    if schema.get_view("required") is .Some(required) {
+        let missing = Vec.new<str>()
+        if required is .List(items) {
+            for item in items.view_of() {
+                let .Str(key) = item else { return "" }
+                if !parsed.get_view(key).is_some() { missing.push(key.clone()) }
+            }
+        } else if required is .Str(text) {
+            for c in text.chars() {
+                let key = ""
+                std.text.push_char(mut key, c)
+                if !parsed.get_view(key).is_some() { missing.push(move key) }
+            }
+        } else if required.is_object() {
+            for key in move keys(required) {
+                if !parsed.get_view(key).is_some() { missing.push(move key) }
+            }
+        } else { return "" }
+        if missing.len() > 0 { return "schema: missing required ${std.text.join(missing, ", ")}" }
+    }
+    let .Some(props) = schema.get_view("properties") else { return "" }
+    for key in keys(props) {
+        let .Some(value) = parsed.get_view(key) else { continue }
+        let .Some(prop) = props.get_view(key) else { continue }
+        if prop.get_view("type") is .Some(declared) {
+            let .Some(ok) = accepts_type(value, declared) else { return "" }
+            if !ok { return "schema: $key is not ${py_str(declared)}" }
+        }
+        if prop.get_view("enum") is .Some(options) {
+            let .Some(ok) = in_enum(value, options) else { return "" }
+            if !ok { return "schema: $key not in enum" }
+        }
+    }
+    ""
+}
+
+priv fn check_envelope(parsed: std.json.Value) -> str {
+    if !parsed.is_object() { return "consolidation: JSON is not an object" }
+    let present = false
+    let bad = Vec.new<str>()
+    for key in ["creates", "updates", "deletes"] {
+        if parsed.get_view(key) is .Some(value) {
+            present = true
+            if !value.is_array() { bad.push(key.clone()) }
+        }
+    }
+    if !present { return "consolidation: missing creates/updates/deletes envelope" }
+    if bad.len() > 0 { return "consolidation: ${std.text.join(bad, ", ")} is not a list" }
+    ""
+}
+
+priv fn check_answer(message: std.json.Value, op: str, body: std.json.Value) -> str {
+    let text = if message.get_view("content") is .Some(content) {
+        if content is .Str(s) { stripped(s) } else { stripped("") }
+    } else { stripped("") }
+    if text.len() == 0 {
+        if has_tool_call(message) { return "" }
+        return "empty content (reasoning-only or no output)"
+    }
+    let schema = caller_schema(body)
+    if op != "retain" && op != "consolidation" && !schema.is_some() { return "" }
+    let parsed = std.json.Value.parse(unfenced(text)) catch {
+        std.json.Bad { .. } => { return "content is not valid JSON (markdown/prose leak)" }
+    }
+    if schema is .Some(spec) { return check_schema(parsed, spec) }
+    if op == "consolidation" { return check_envelope(parsed) }
+    if parsed.is_array() {
+        if parsed.len() > 0 { return "" }
+    } else if parsed.is_object() {
+        if parsed.get_view("facts") is .Some(facts) {
+            if facts.is_array() && facts.len() > 0 { return "" }
+        }
+    } else { return "JSON is neither object nor array" }
+    "missing/empty `facts` list"
+}
+
+priv fn first_message(payload: std.json.Value) -> Option<view std.json.Value> {
+    let .Some(choices) = payload.get_view("choices") else { return .None }
+    let .List(items) = choices else { return .None }
+    if items.len() == 0 { return .None }
+    for choice in items.view_of() {
+        let .Some(message) = choice.get_view("message") else { return .None }
+        if !valid_message(message) { return .None }
+    }
+    let .Some(first) = items[0].get_view("message") else { return .None }
+    if first.len() == 0 { return .None }
+    .Some(first)
+}
+
+pub fn parse_content(payload: std.json.Value) -> str {
+    let .Some(first) = first_message(payload) else { return "" }
+    field(first, "content")
+}
+
+pub fn check_fidelity(payload: std.json.Value, op: str, body: std.json.Value) -> str {
+    let .Some(first) = first_message(payload) else { return "the answer is not in the OpenAI form" }
+    check_answer(first, op, body)
+}
+
+priv fn event_delta(message: std.json.Value) -> std.json.Value {
+    let delta = obj()
+    for key in keys(message) {
+        let .Some(value) = message.get_view(key) else { continue }
+        if value.is_null() { continue }
+        if key == "tool_calls" && truth(value) {
+            let indexed = arr()
+            if value is .List(calls) {
+                for i in 0..calls.len() {
+                    let call = obj()
+                    put(mut call, "index", ju(i))
+                    for k in keys(calls[i]) { put(mut call, k, get(calls[i], k)) }
+                    push(mut indexed, move call)
+                }
+            }
+            put(mut delta, key, move indexed)
+        } else { put(mut delta, key, value.to_owned()) }
+    }
+    delta
+}
+
+priv fn event_choice(i: u64, move delta: std.json.Value, move reason: std.json.Value) -> std.json.Value {
+    let choice = obj()
+    put(mut choice, "index", ju(i))
+    put(mut choice, "delta", move delta)
+    put(mut choice, "finish_reason", move reason)
+    choice
+}
+
+pub fn events(answer: std.json.Value) -> str {
+    let head = obj()
+    let text = arr()
+    let end = arr()
+    for key in keys(answer) {
+        if key == "usage" { continue }
+        if key == "choices" { put(mut head, key, .Null) }
+        else { put(mut head, key, get(answer, key)) }
+    }
+    if answer.get_view("choices") is .Some(choices) {
+        if choices is .List(items) {
+            for i in 0..items.len() {
+                let .Some(message) = items[i].get_view("message") else { continue }
+                push(mut text, event_choice(i, event_delta(message), .Null))
+                let reason = get(items[i], "finish_reason")
+                if !truth(reason) { reason = js("stop") }
+                push(mut end, event_choice(i, obj(), move reason))
+            }
+        }
+    }
+    put(mut head, "object", js("chat.completion.chunk"))
+    put(mut head, "choices", move text)
+    let first = py_dump(head)
+    put(mut head, "choices", move end)
+    put(mut head, "usage", get(answer, "usage"))
+    "data: $first\n\ndata: ${py_dump(head)}\n\ndata: [DONE]\n\n"
+}
+
+test "only the first choice answers but every message must have valid shape" {
+    let invalid = parse(r#"{"choices":[{"message":{"content":"ok"}},{"message":{"content":[]}}]}"#)
+    assert check_fidelity(invalid, "chat", .Null) == "the answer is not in the OpenAI form"
+    assert parse_content(invalid) == ""
+    let empty = parse(r#"{"choices":[{"message":{"content":"\u3000\u001c"}},{"message":{"content":"ok"}}]}"#)
+    assert check_fidelity(empty, "chat", .Null) == "empty content (reasoning-only or no output)"
+    let tool = parse(r#"{"choices":[{"message":{"content":null,"tool_calls":[{"custom":{}}]}}]}"#)
+    assert check_fidelity(tool, "retain", .Null) == ""
+}
+
+test "fences and fixed answer envelopes" {
+    let answer = parse(r#"{"choices":[{"message":{"content":" ```json\n{\"creates\":[],\"updates\":false,\"deletes\":null}\n``` "}}]}"#)
+    assert check_fidelity(answer, "consolidation", .Null) == "consolidation: updates, deletes is not a list"
+    assert check_fidelity(answer, "retain", .Null) == "missing/empty `facts` list"
+    assert check_fidelity(answer, "evolve", .Null) == ""
+    let array = parse(r#"{"choices":[{"message":{"content":"```[1]```"}}]}"#)
+    assert check_fidelity(array, "retain", .Null) == ""
+}
+
+test "caller schema overrides the lane and separates integers from booleans" {
+    let body = parse(r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{"required":["n"],"properties":{"n":{"type":["integer","null"],"enum":[3,null]}}}}}}"#)
+    let valid = parse(r#"{"choices":[{"message":{"content":"{\"n\":null}"}}]}"#)
+    assert check_fidelity(valid, "retain", body) == ""
+    let wrong = parse(r#"{"choices":[{"message":{"content":"{\"n\":true}"}}]}"#)
+    assert check_fidelity(wrong, "retain", body) == "schema: n is not ['integer', 'null']"
+    let other = parse(r#"{"choices":[{"message":{"content":"{\"n\":4}"}}]}"#)
+    assert check_fidelity(other, "chat", body) == "schema: n not in enum"
+    let invalid = parse(r#"{"choices":[{"message":{"content":"none"}}]}"#)
+    assert check_fidelity(invalid, "chat", body) == "content is not valid JSON (markdown/prose leak)"
+}
+
+test "probe padding ends on a whole observation or sentence" {
+    let consolidation = field(at(probe_messages("consolidation"), 1), "content")
+    assert consolidation.len() == 32963
+    assert consolidation.ends_with(r#"(observation 269)","context":"conversation between agent and user"}"#)
+    let evolve = field(at(probe_messages("evolve"), 1), "content")
+    assert evolve.ends_with("the first ones to fill up. ")
+    assert probe_messages("generic") == probe_messages("chat")
+}
+
+test "event bytes preserve ordering, escaping, call index and final usage" {
+    let answer = parse(r#"{"choices":[{"message":{"content":null,"tool_calls":[{"custom":{"input":"é"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":8}}"#)
+    let text = r#"{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "custom": {"input": "\u00e9"}}]}, "finish_reason": null}], "object": "chat.completion.chunk"}"#
+    let end = r#"{"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "object": "chat.completion.chunk", "usage": {"total_tokens": 8}}"#
+    assert events(answer) == "data: $text\n\ndata: $end\n\ndata: [DONE]\n\n"
+}

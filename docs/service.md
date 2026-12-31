@@ -12,12 +12,13 @@ curl -s --retry 5 --retry-connrefused http://127.0.0.1:8002/health
 
 The script makes two launchd agents for your user. One starts the server when you log in and again if it stops. The other runs a discovery pass at login and every six hours. A service does not see the variables of your shell, so the key has to be in the file. Keep the cloned folder: the service runs from it.
 
-You can run the script again after an update. It keeps your settings, and it finds the agents and the folder that it made before. These variables change what it does the first time:
+You can run the script again after an update. It keeps your settings and the server you chose, and it finds the agents and the folder that it made before. These variables change what it does the first time:
 
 | variable | default | sets |
 |---|---|---|
 | `MESH_HOME` | `~/.model-mesh` | the folder for settings and results |
 | `MESH_LABEL_PREFIX` | `local` | the start of the agents' names |
+| `MESH_ENGINE` | `python` | the server: `python`, or `native` for [the Blood server](../RESULTS.md). `native` needs the `blood` compiler, but no Python |
 | `MESH_HOST`, `MESH_PORT` | `127.0.0.1`, `8002` | the address, written to a new `config.yaml` |
 | `MESH_PYTHON` | the first Python 3.12 or newer | the Python for the virtual environment |
 | `MESH_DISCOVER_INTERVAL_S` | `21600` | seconds between two discovery passes |

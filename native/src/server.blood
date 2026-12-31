@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+priv fn local_host(host: str) -> bool {
+    host == "localhost" || host == "::1" || host == std.text.join(["127","0","0","1"],".")
+}
+priv fn host_part(authority: str) -> str {
+    let parts = authority.split("@")
+    let name = parts[parts.len()-1]
+    if name.starts_with("[") {
+        let end = name.find("]") ?? 0
+        if end == 0 { return "invalid.host" }
+        return name[1..end].clone()
+    }
+    let end = name.find(":") ?? name.len()
+    name[0..end].clone()
+}
+priv fn page_error(listen: str,origin: str,host: str) -> str {
+    let value = std.text.ascii_lower_str(origin)
+    if origin == "null" { return "requests from web pages are refused" }
+    if value.starts_with("http:") || value.starts_with("https:") {
+        let parts = value.split("/")
+        if parts.len() < 3 || !local_host(host_part(parts[2])) { return "requests from web pages are refused" }
+    }
+    if local_host(listen) {
+        let name = host_part(std.text.ascii_lower_str(host))
+        let labels = name.split(".")
+        let suffix = labels[labels.len()-1]
+        let digits = !suffix.is_empty()
+        for i in 0..suffix.len() { let c = suffix.byte(i); if c < 48 || c > 57 { digits = false; break } }
+        if labels.len() > 1 && !digits && suffix != "localhost" && suffix != "internal" {
+            return "the Host header names a web site and not this computer"
+        }
+    }
+    ""
+}
+priv fn param(query: str,key: str) -> Option<str> {
+    let pairs = http.parse_query_pairs(query) ?? Vec.new<(str,str)>()
+    let value: Option<str> = .None
+    for pair in pairs { if pair.0 == key { value = .Some(pair.1.clone()) } }
+    move value
+}
+priv fn invalid_param(key: str,value: str) -> http.Response {
+    let floating = key == "hours"
+    let item = one("type",js(if floating { "float_parsing" } else { "int_parsing" }))
+    let loc = arr()
+    push(mut loc,js("query")); push(mut loc,js(key))
+    put(mut item,"loc",move loc)
+    let kind = if floating { "number" } else { "integer" }
+    put(mut item,"msg",js("Input should be a valid $kind, unable to parse string as ${kind}"))
+    put(mut item,"input",js(value))
+    let errors = arr(); push(mut errors,move item)
+    reply(422,one("detail",move errors))
+}
+priv fn span(rx: [u8],s: std.bytes.Span) -> [u8] from { rx } {
+    let off = s.off.to_u64()
+    rx[off..off+s.len.to_u64()]
+}
+priv fn dispatch(cfg: std.json.Value,req: http.WireRequest,rx: [u8]) -> http.Response needs { Platform,Store,Audit } {
+    let target = std.text.from_utf8_slice(span(rx,req.head.target)) ?? ""
+    let parts = target.splitn("?",2)
+    let path = parts[0]
+    let query = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let post = match path {
+        "/v1/chat/completions" | "/mesh/probe" | "/mesh/score" => true,
+        "/v1/models" | "/health" | "/mesh/status" | "/mesh/models" | "/mesh/exclusions" | "/mesh/discovery" => false,
+        _ => return reply(404,one("detail",js("Not Found"))),
+    }
+    if (post && req.head.method != .Post) || (!post && req.head.method != .Get) {
+        let res = reply(405,one("detail",js("Method Not Allowed")))
+        res.headers = if post { "allow: POST\r\n" } else { "allow: GET\r\n" }
+        return res
+    }
+    let denied = page_error(field(get(cfg,"listen"),"host"),http.request_header(req,rx,"origin") ?? "",http.request_header(req,rx,"host") ?? "")
+    if !denied.is_empty() { return reply(403,one("detail",js(denied))) }
+    match path {
+        "/v1/chat/completions" => chat(cfg,std.json.Value.parse_bytes(span(rx,req.body)) ?? std.json.Value.Null),
+        "/v1/models" => reply(200,models(cfg,false)),
+        "/health" => health(cfg),
+        "/mesh/status" => reply(200,status_page(cfg)),
+        "/mesh/models" => reply(200,models(cfg,true)),
+        "/mesh/probe" => discovery_pass(cfg),
+        "/mesh/score" => scoring_pass(cfg,false),
+        "/mesh/exclusions" => {
+            let hours = EXCLUSIONS_HOURS
+            if param(query,"hours") is .Some(s) {
+                let .Ok(value) = try std.num.parse_f64(s) else { return invalid_param("hours",s) }
+                hours = value
+            }
+            reply(200,exclusions(cfg,hours))
+        },
+        _ => {
+            let limit = DISCOVERY_LIMIT
+            if param(query,"limit") is .Some(s) {
+                let parsed: Option<i64> = try std.num.parse_i64(s)
+                let .Some(value) = parsed else { return invalid_param("limit",s) }
+                limit = value
+            }
+            reply(200,discovery_history(cfg,limit))
+        },
+    }
+}
+priv layer Routes(cfg: view std.json.Value): http.ConnHandler needs { Platform,Store,Audit } {
+    fn check_head(_head: http.RequestHead,_rx: [u8],_date: [u8],mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(req: http.WireRequest,rx: [u8],date: [u8],close: bool,mut tx: std.bytes.Bytes) {
+        let res = dispatch(cfg,req,rx)
+        http.write_response(mut tx,move res,date,close,if req.head.method == .Head { .HeadOnly } else { .Full })
+    }
+}
+// The HTTP parser rejects an empty authority before dispatch. The reference
+// treats it as an unnamed local host, and sends malformed brackets to its page gate.
+priv fn prepare_host(mut conn: http.Conn) {
+    if conn.head_checked() || conn.at >= conn.rx.len() { return }
+    let scan = conn.scan
+    let start = conn.at
+    let end = http.scan_head(conn.rx.view_of()[start..conn.rx.len()],mut scan) ?? 0
+    if end == 0 { return }
+    let bytes = conn.rx.view_of()
+    let line = start
+    while line < start+end {
+        let stop = std.bytes.find_byte(bytes,line,start+end,13)
+        if stop >= line+5 && std.bytes.eq_ignore_ascii_case(bytes,line,line+5,"host:") {
+            let .Ok(raw) = try std.text.from_utf8_slice(bytes[line+5..stop]) else { return }
+            let host = raw.trim_view()
+            let authority = if host.is_empty() { " localhost" }
+                else if host.starts_with("[") && !host.contains("]") { " invalid.host" }
+                else { return }
+            let replacement = std.bytes.Bytes.new()
+            replacement.push_bytes(bytes[0..line+5])
+            replacement.push_str(authority)
+            replacement.push_bytes(bytes[stop..bytes.len])
+            conn.rx = move replacement
+            return
+        }
+        line = stop+2
+    }
+}
+priv fn connection(fd: i32) needs { Platform,http.ConnHandler } {
+    defer Platform.close(fd)
+    let policy = http.Config { max_body:std.u32.MAX.to_u64() }
+    let conn = http.Conn.open(policy,(mono()*1000.0).to_u64())
+    let buf = Vec.filled<u8>(16384,0)
+    let buffered = false
+    while true {
+        if !buffered {
+            let n = Platform.recv(fd,mut buf)
+            if n == 0 { return }
+            conn.rx.push_bytes(buf.view_of()[0..n])
+        }
+        let stamp = std.time.Timestamp { ns:(now()*1000000000.0).to_i64() }
+        let date = http.date_header(stamp)
+        prepare_host(mut conn)
+        http.received_handler_service(mut conn,policy,http.Now { ms:(mono()*1000.0).to_u64(),date })
+        buffered = false
+        if !conn.tx.is_empty() {
+            let n = conn.tx.len()
+            if !Platform.send(fd,conn.tx) { return }
+            http.wrote(mut conn,n,policy,(mono()*1000.0).to_u64())
+            // Only re-drive buffered bytes after a write. A partial body needs another read.
+            buffered = conn.owed()
+        }
+        if conn.phase() is .Closing { .. } | .Closed { return }
+    }
+}
+priv fn schedule(cfg: std.json.Value) needs { Platform,Store,Audit } {
+    let sc = get(cfg,"scoring")
+    sleep_s(num(sc,"startup_delay_s"))
+    while true {
+        let _ = scoring_pass(cfg,true)
+        sleep_s(num(sc,"interval_s"))
+    }
+}
+priv fn worker(fd: i32,cfg: std.json.Value) needs { Platform,Store,Audit } {
+    if fd < 0 { schedule(cfg) } else { provide { Routes(cfg) } { connection(fd) } }
+}
+struct Job { fd: i32, settings: std.json.Value }
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host,std.sys.Threads.Live,Platform,Store,Audit } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("model-mesh 0.1.1\n")?; return 0 }
+        let cfg = config()
+        if !field(cfg,"error").is_empty() { log_line(field(cfg,"error")); return 1 }
+        let listen = get(cfg,"listen")
+        let host = field(listen,"host")
+        let port = num(listen,"port").to_u16()
+        if args.len() == 1 && args[0] == "--address" { std.sys.Stdio.write_out("$host:$port\n")?; return 0 }
+        if !init_store(field(cfg,"db_path")) { log_line("cannot open mesh database"); return 1 }
+        end_auth_rests()
+        init_shared()
+        let fd = Platform.listen(host,port)
+        if fd < 0 { log_line("cannot open mesh listener"); return 1 }
+        defer Platform.close(fd)
+        let scheduled = truth(get(get(cfg,"scoring"),"enabled"))
+        let threads = Vec.new_linear<std.sys.Thread<()>>()
+        while true {
+            let peer = if scheduled { -1i32 } else { Platform.accept(fd) }
+            if !scheduled && peer < 0 { break }
+            scheduled = false
+            let i = threads.len_linear()
+            while i > 0 {
+                i -= 1
+                if threads.view_linear()[i].is_finished() {
+                    if threads.try_remove(i) is .Some(thread) { std.sys.Thread.join(move thread) }
+                }
+            }
+            let job = Job { fd:peer,settings:cfg.clone() }
+            match std.sys.Thread.spawn(move job,{ move task => worker(task.fd,task.settings) }) {
+                .Ok(thread) => threads.push_linear(move thread),
+                .Err(e) => { if e.arg.fd >= 0 { Platform.close(e.arg.fd) }; log_line("cannot start mesh worker") },
+            }
+        }
+        threads.drain_with { move thread => std.sys.Thread.join(move thread) }
+        1
+    }
+}
+test "page checks cover origins and public hostnames" {
+    assert page_error("localhost","null","localhost") != ""
+    assert page_error("localhost","http://localhost:8080","localhost") == ""
+    assert page_error("localhost","","service.example") != ""
+}

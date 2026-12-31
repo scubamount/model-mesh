@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+priv fn valid(body: Py) -> bool needs { Python } {
+    if !Python.is_dict(body) { return false }
+    let messages = body.get(c"messages")
+    if !Python.is_list(messages) { return false }
+    for i in 0..messages.len() {
+        if !Python.is_dict(messages.at(i)) { return false }
+    }
+    true
+}
+priv fn problem(c: Context, code: u64, message: Py, evidence: Py) -> Py needs { Python } {
+    c.host.call(c"problem", [integer(code), message, evidence])
+}
+priv fn operation(alias: Py) -> Py needs { Python } {
+    alias.call(c"get", [text(c"op_class"), text(c"chat")])
+}
+priv fn describe(a: Py) -> Py needs { Python } {
+    fmt(c"{}: {} {}", [a.get(c"model_id"), a.get(c"status"), a.get(c"detail")])
+}
+
+// Nothing reaches a streaming client until the answer passes the lane's check.
+priv fn events(c: Context, answer: Py) -> Py needs { Python } {
+    let head = answer.call(c"copy", [])
+    head.put(c"object", text(c"chat.completion.chunk"))
+    let usage = head.call(c"pop", [text(c"usage"), Python.nothing()])
+    let chunks = Python.list()
+    let endings = Python.list()
+    let choices = answer.get(c"choices")
+    for i in 0..choices.len() {
+        let choice = choices.at(i)
+        let delta = c.host.call(c"without_nulls", [choice.get(c"message")])
+        let calls = delta.get(c"tool_calls")
+        if calls.truth() {
+            let indexed = Python.list()
+            for j in 0..calls.len() {
+                let item = Python.dict()
+                item.put(c"index", integer(j))
+                let _ = item.call(c"update", [calls.at(j)])
+                indexed.push(item)
+            }
+            delta.put(c"tool_calls", indexed)
+        }
+        let chunk = Python.dict()
+        chunk.put(c"index", integer(i))
+        chunk.put(c"delta", delta)
+        chunk.put(c"finish_reason", Python.nothing())
+        chunks.push(chunk)
+        let end = Python.dict()
+        end.put(c"index", integer(i))
+        end.put(c"delta", Python.dict())
+        let reason = choice.get(c"finish_reason")
+        end.put(c"finish_reason", if reason.truth() { reason } else { text(c"stop") })
+        endings.push(end)
+    }
+    head.put(c"choices", chunks)
+    let first = c.host.call(c"dumps", [head])
+    head.put(c"choices", endings)
+    head.put(c"usage", usage)
+    fmt(c"data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", [first, c.host.call(c"dumps", [head])])
+}
+priv fn success(c: Context, answer: Py, stream: bool, headers: Py) -> Py needs { Python } {
+    if stream { return c.host.call(c"stream", [events(c, answer), headers]) }
+    c.host.call(c"json_reply", [answer, integer(200), headers])
+}
+
+@export("mesh_chat") pub fn chat(host: Py, body: Py) -> Py needs { Python } {
+    let c = context(host)
+    let evidence = Python.dict()
+    if !valid(body) {
+        return problem(c, 400, text(c"the request must be a JSON object with a list of messages"), evidence)
+    }
+    let model = host.call(c"model_name", [body.get(c"model")])
+    let alias = host.attr(c"aliases").call(c"get", [model])
+    let stream = body.call(c"pop", [text(c"stream"), Python.nothing()]).truth()
+    let _ = body.call(c"pop", [text(c"stream_options"), Python.nothing()])
+    let error = host.call(c"key_error", [])
+    if !error.none() { return problem(c, 503, error, evidence) }
+    let headers = Python.dict()
+    if alias.none() {
+        let l = lane(c, text(c"generic"))
+        let a = dial(l, model, body, text(c"request"), l.timeout, Python.nothing())
+        if a.ok { return success(c, a.answer, stream, headers) }
+        evidence.put(c"attempt", a.record)
+        return problem(c, if reject(a.code) { 400 } else { 502 }, describe(a.record), evidence)
+    }
+    let provider = host.attr(c"provider")
+    if !c.db.call(c"live_models", [provider]).truth() {
+        let catalog = host.call(c"catalog", [integer(30)])
+        if !catalog.at(0).none() {
+            return problem(c, 503, fmt(c"the provider's model list can not be read: {}: {}", [catalog.at(0), catalog.at(1)]), evidence)
+        }
+        let _ = c.db.call(c"sync_catalog", [provider, catalog.at(1)])
+    }
+    let pool = candidates(c, alias)
+    if !pool.truth() {
+        return problem(c, 503, fmt(c"no model in the provider's list fits {}: check its include and exclude patterns", [model]), evidence)
+    }
+    let op = operation(alias)
+    let l = lane(c, op)
+    let started = c.mono()
+    let request_id = host.call(c"request_id", [])
+    let r = route(l, pool, body, request_id)
+    let elapsed_ms = (c.mono() - started) * 1000.0
+    let ok = !r.answer.none()
+    Python.set_attr(c.router, c"_failed_for_key", Python.boolean(!ok && r.auth))
+    let _ = host.call(c"audit", [model, op, integer(pool.len()), r.excluded, r.attempts,
+        Python.boolean(ok), Python.boolean(r.swept), Python.boolean(r.reprobed),
+        request_id, decimal(elapsed_ms), integer(r.probe_dial_count), integer(r.passed_probes)])
+    if ok {
+        headers.put(c"x-mesh-routed-model", host.call(c"quote", [r.model]))
+        headers.put(c"x-mesh-attempts", fmt(c"{}", [integer(r.attempts.len())]))
+        return success(c, r.answer, stream, headers)
+    }
+    let first = if r.attempts.truth() { describe(r.attempts.at(0)) } else { text(c"all rest") }
+    evidence.put(c"op_class", op)
+    evidence.put(c"reprobed", Python.boolean(r.reprobed))
+    evidence.put(c"models_tried", r.attempts)
+    problem(c, if r.refused { 400 } else { 503 }, fmt(c"every model failed for {}. First {}", [model, first]), evidence)
+}
+
+@export("mesh_health") pub fn health(host: Py) -> Py needs { Python } {
+    let c = context(host)
+    let problems = Python.dict()
+    let degraded = Python.dict()
+    let catalog = host.call(c"catalog", [decimal(10.0)])
+    if !catalog.at(0).none() {
+        problems.put(c"catalog", fmt(c"unreachable: {}", [catalog.at(0)]))
+    } else if c.router.call(c"key_refused", []).truth() {
+        problems.put(c"key", text(c"the provider refused it in the last request"))
+    }
+    let now = c.now()
+    let aliases = host.attr(c"aliases")
+    let names = host.call(c"keys", [aliases])
+    let window = host.field(c"window")
+    for i in 0..names.len() {
+        let name = names.at(i)
+        let alias = aliases.call(c"get", [name])
+        let pool = candidates(c, alias)
+        let l = lane(c, operation(alias))
+        let eligible = for j in 0..pool.len() {
+            if exclusion(l, pool.at(j)).none() { break true }
+        } else { false }
+        if eligible { continue }
+        let last = 0.0
+        for j in 0..pool.len() {
+            last = std.num.max(last, c.db.call(c"last_success_ts", [pool.at(j), l.op]).num())
+        }
+        if now - last <= window {
+            Python.put(degraded, name, fmt(c"no admitted candidate; last ok {:.0f}s ago (sweep backstop serving)", [decimal(now - last)]))
+            continue
+        }
+        let tried = 0.0
+        for j in 0..pool.len() {
+            tried = std.num.max(tried, c.db.call(c"last_sample_ts", [pool.at(j), l.op]).num())
+        }
+        if now - tried > window {
+            Python.put(degraded, name, fmt(c"no admitted candidate and no traffic in {:.0f}s (idle, servability unknown)", [decimal(window)]))
+        } else {
+            Python.put(problems, name, fmt(c"cannot serve: attempts in the last {:.0f}s, none succeeded, and no eligible candidate", [decimal(window)]))
+        }
+    }
+    let result = Python.dict()
+    result.put(c"status", if problems.truth() { text(c"unhealthy") } else if degraded.truth() { text(c"degraded") } else { text(c"healthy") })
+    if problems.truth() { result.put(c"problems", problems) }
+    if problems.truth() || degraded.truth() { result.put(c"degraded", degraded) }
+    host.call(c"json_reply", [result, if problems.truth() { integer(503) } else { integer(200) }, Python.dict()])
+}

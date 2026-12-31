@@ -1,137 +1,122 @@
 // SPDX-License-Identifier: Apache-2.0
 namespace mesh
 
-@derive(Copy) struct Attempt { record: Py, answer: Py, code: u64, ok: bool }
-fn attempt(id: Py, status: Py, ms: Py, detail: Py, answer: Py, code: u64) -> Attempt needs { Python } {
-    let record = Python.dict()
-    record.put(c"model_id", id)
-    record.put(c"status", status)
-    record.put(c"latency_ms", ms)
-    record.put(c"detail", detail)
-    Attempt { record, answer, code, ok: status.eq(c"ok") }
+struct Attempt { record: std.json.Value, answer: std.json.Value = .Null, code: u64 = 0, ok: bool = false }
+fn attempt(id: str,status: str,ms: f64,detail: str,code: u64,move payload: std.json.Value) -> Attempt {
+    let rec = one("model_id",js(id))
+    put(mut rec,"status",js(status))
+    put(mut rec,"latency_ms",if ms < 0.0 { std.json.Value.Null } else { jn(ms) })
+    put(mut rec,"detail",js(detail))
+    Attempt { record:move rec,answer:move payload,code,ok:status == "ok" }
 }
-fn skip(id: Py, status: std.ffi.CStr, why: Py) -> Attempt needs { Python } {
-    attempt(id, text(status), Python.nothing(), why, Python.nothing(), 0)
-}
+fn skip(id: str,status: str,detail: str) -> Attempt { attempt(id,status,-1.0,detail,0,.Null) }
 fn reject(code: u64) -> bool { code == 400 || code == 413 || code == 422 }
-
-priv fn failed(c: Context, id: Py, hung: bool) needs { Python } {
-    let breaker = c.db.call(c"breaker_get", [id])
-    let state = breaker.get(c"state")
-    let threshold = c.cfg.field(c"breaker_threshold")
-    let count = breaker.get(c"consec_fails").num() + 1.0
-    if hung { count = std.num.max(count, threshold) }
-    let n = integer(count.to_u64())
-    if !state.eq(c"recovering") && count < threshold {
-        let _ = c.host.call(c"count_failures", [id, n])
-        return
+priv fn failed(cfg: std.json.Value,id: str,hung: bool) needs { Platform,Store } {
+    let b = breaker_get(id)
+    let state = field(b,"state")
+    let threshold = setting(cfg,"breaker_threshold").to_u64()
+    let count = num(b,"consec_fails").to_u64()+1
+    if hung { count = std.num.max(count,threshold) }
+    if state != "recovering" && count < threshold { count_failures(id,count); return }
+    let cd = setting(cfg,"breaker_cooldown_s")
+    if state == "recovering" || state == "down" {
+        cd = std.num.min(std.num.max(num(b,"cooldown_s"),cd)*2.0,setting(cfg,"breaker_cooldown_max_s"))
     }
-    let cooldown = c.cfg.field(c"breaker_cooldown_s")
-    if state.eq(c"recovering") || state.eq(c"down") {
-        cooldown = std.num.min(std.num.max(breaker.get(c"cooldown_s").num(), cooldown) * 2.0,
-            c.cfg.field(c"breaker_cooldown_max_s"))
-    }
-    let cd = decimal(cooldown)
-    let _ = c.host.call(c"breaker", [id, text(c"down"), n, cd, decimal(c.now() + cooldown)])
-    if state.eq(c"recovering") {
-        let _ = c.host.call(c"warning", [text(c"breaker-transition model=%s recovering->down consec=%d cooldown_s=%.0f (failed recovery probe; doubled cooldown)"), id, n, cd])
-    } else {
-        let _ = c.host.call(c"warning", [text(c"breaker-transition model=%s %s->down consec=%d cooldown_s=%.0f (threshold=%d)"), id, state, n, cd, integer(threshold.to_u64())])
-    }
+    breaker_set(id,"down",count,cd,now()+cd)
+    let why = if state == "recovering" { "failed recovery probe; doubled cooldown" } else { "threshold=$threshold" }
+    log_line("breaker-transition model=$id $state->down consec=$count cooldown_s=${fixed_dec(cd,0)} ($why)")
 }
-
-priv fn quota(c: Context, id: Py, retry: Py) needs { Python } {
-    let _ = c.router.call(c"_on_quota_hit", [id, retry])
-    let delay = if retry.none() { c.cfg.field(c"provider_pause_default_s") } else { retry.num() }
-    let window = std.num.min(delay, c.cfg.field(c"provider_pause_max_s"))
-    let until = std.num.max(c.router.field(c"_provider_pause_until"), c.now() + window)
-    Python.set_attr(c.router, c"_provider_pause_until", decimal(until))
-    let _ = c.host.call(c"warning", [text(c"provider-pause armed: 429 on %s, window=%.1fs (retry-after=%s)"), id, decimal(window), retry])
+priv fn content(msg: std.json.Value,key: str) -> str {
+    if msg.get_view("content") is .Some(v) { return diagnostic_str(v,key) }
+    "None"
 }
-
-fn dial(l: Lane, id: Py, body: Py, source: Py, grant: f64, request_id: Py) -> Attempt needs { Python } {
-    let c = l.ctx
-    let b = c.db.call(c"breaker_get", [id])
-    let state = b.get(c"state")
-    if (state.eq(c"down") || state.eq(c"auth")) && c.now() >= b.get(c"cooldown_until").num() {
-        let _ = c.host.call(c"recover", [id])
+priv fn log_bad(id: str,op: str,source: str,chars: u64,why: str,key: str,body: std.json.Value,payload: std.json.Value) needs { Platform } {
+    let messages = get(body,"messages")
+    let system = clip(quoted(content(at(messages,0),key)),200)
+    let user = content(at(messages,std.num.max(1u64,messages.len())-1),key)
+    let remaining = char_count(user)
+    let tail = ""
+    for c in user.chars() { if remaining <= 300 { std.text.push_char(mut tail,c) }; remaining -= 1 }
+    let last = clip(quoted(tail),300)
+    let response = clip(quoted(hide(key,parse_content(payload))),300)
+    log_line(hide(key,"fidelity-fail model=$id op_class=$op source=$source payload_chars=$chars why=$why system=$system user_tail=$last response=$response"))
+}
+fn dial(cfg: std.json.Value,id: str,body: std.json.Value,op: str,source: str,grant: f64,rid: str) -> Attempt needs { Platform,Store } {
+    let b = breaker_get(id)
+    let state = field(b,"state")
+    if (state == "down" || state == "auth") && now() >= num(b,"cooldown_until") {
+        breaker_set(id,"recovering",num(b,"consec_fails").to_u64(),num(b,"cooldown_s"),num(b,"cooldown_until"))
     }
     let budget = grant
-    if budget <= 0.0 {
-        return skip(id, c"skipped-budget", fmt(c"non-positive dial grant {:.1f}s", [decimal(budget)]))
-    }
+    if budget <= 0.0 { return skip(id,"skipped-budget","non-positive dial grant ${fixed_dec(budget,1)}s") }
     while true {
-        let left = c.router.field(c"_provider_pause_until") - c.now()
+        let pause = shared { mut s => s.pause }
+        let left = pause-now()
         if left <= 0.0 { break }
-        if left >= budget - 1.0 {
-            return skip(id, c"skipped-provider-pause", fmt(c"provider 429 Retry-After window: {:.1f}s left", [decimal(left)]))
-        }
-        let _ = c.host.call(c"sleep", [decimal(left)])
+        if left >= budget-1.0 { return skip(id,"skipped-provider-pause","provider 429 Retry-After window: ${fixed_dec(left,1)}s left") }
+        sleep_s(left)
         budget -= left
     }
-    let rest = c.router.call(c"quota_left", [id]).num()
-    if rest > 0.0 {
-        return skip(id, c"skipped-quota-cooldown", fmt(c"model 429 quota cooldown: {:.1f}s left", [decimal(rest)]))
+    let rest = quota_left(id)
+    if rest > 0.0 { return skip(id,"skipped-quota-cooldown","model 429 quota cooldown: ${fixed_dec(rest,1)}s left") }
+    let (key,error) = resolve_key(cfg)
+    if !error.is_empty() { return skip(id,"skipped-key",error) }
+    let outgoing = body.clone()
+    put(mut outgoing,"model",js(id))
+    let chars = 0u64
+    if body.get_view("messages") is .Some(messages) {
+        for i in 0..messages.len() {
+            if messages.at_view(i) is .Some(msg) {
+                if msg.get_view("content") is .Some(v) { chars += char_count(py_str(v)) }
+            }
+        }
     }
-    let key = c.router.attr(c"api_key")
-    let headers = Python.dict()
-    headers.put(c"Content-Type", text(c"application/json"))
-    headers.put(c"Authorization", fmt(c"Bearer {}", [key]))
-    let outgoing = body.call(c"copy", [])
-    outgoing.put(c"model", id)
-    let chars = c.host.call(c"chars", [body])
-    let start = c.mono()
-    let result = c.router.call(c"_transport", [c.host.attr(c"url"), outgoing, headers, decimal(budget)])
-    let elapsed = (c.mono() - start) * 1000.0
-    let ms = decimal(elapsed)
-    let code = result.at(0).num().to_u64()
-    let payload = result.at(1)
-    let none = Python.nothing()
+    let start = mono()
+    let res = fetch(cfg,key,py_dump(outgoing),budget)
+    let ms = (mono()-start)*1000.0
+    let code = res.code
+    if code == 429 { quota_hit(cfg,id,res.retry) }
     if code == 200 {
-        let check = c.host.call(c"check_fidelity", [payload, l.op, body])
-        if !check.at(0).truth() {
-            let status = text(c"fidelity-fail")
-            let _ = c.db.call(c"record", [id, l.op, source, status, ms, chars, request_id])
-            let why = check.at(1)
-            let fields = c.host.call(c"fidelity_fields", [body, key, payload])
-            let _ = c.host.call(c"warning", [text(c"fidelity-fail model=%s op_class=%s source=%s payload_chars=%d why=%s system=%.200r user_tail=%.300r response=%.300r"), id, l.op, source, chars, why, fields.at(0), fields.at(1), fields.at(2)])
-            let _ = c.router.call(c"_fidelity_fail", [id, l.op])
-            return attempt(id, status, ms, why, payload, code)
+        let why = hide(key,check_fidelity(res.payload,op,body))
+        if !why.is_empty() {
+            record(id,op,Sample { source,status:"fidelity-fail",ms,chars,request_id:rid })
+            log_bad(id,op,source,chars,why,key,body,res.payload)
+            fidelity_failed(cfg,id,op)
+            return attempt(id,"fidelity-fail",ms,why,code,.Null)
         }
-        let status = text(c"ok")
-        let _ = c.db.call(c"record", [id, l.op, source, status, ms, chars, request_id])
-        let _ = c.router.call(c"_fidelity_succeed", [id, l.op])
-        let previous = c.db.call(c"breaker_get", [id]).get(c"state")
-        let _ = c.host.call(c"breaker", [id, text(c"healthy"), integer(0), decimal(0.0), decimal(0.0)])
-        if !previous.eq(c"healthy") {
-            let _ = c.host.call(c"warning", [text(c"breaker-transition model=%s %s->healthy"), id, previous])
-        }
-        let _ = c.router.call(c"_on_quota_clear", [id])
-        return attempt(id, status, ms, text(c""), payload, code)
+        record(id,op,Sample { source,status:"ok",ms,chars,request_id:rid })
+        success(id,op)
+        return attempt(id,"ok",ms,"",code,move res.payload)
     }
-    if code == 429 { quota(c, id, payload.get(c"_retry_after_s")) }
-    let status = fmt(c"http-{}", [integer(code)])
-    let detail = c.host.call(c"detail", [key, payload])
-    let log_detail = if detail.truth() { detail } else { text(c"(empty)") }
+    let status = "http-$code"
+    let raw = if res.payload.get_view("error") is .Some(v) { diagnostic_str(v,key) } else if res.payload.get_view("detail") is .Some(v) { diagnostic_str(v,key) } else { "" }
+    let detail = clip(hide(key,raw),200)
+    let logged = if detail.is_empty() { "(empty)" } else { detail.clone() }
     if code == 404 || code == 410 {
-        let _ = c.db.call(c"mark_gone", [id, status])
-        let _ = c.db.call(c"record", [id, l.op, source, status, ms, chars, request_id])
-        detail = text(c"the provider does not serve this model")
+        mark_gone(id,status)
+        record(id,op,Sample { source,status,ms,chars,request_id:rid })
+        detail = "the provider does not serve this model"
     } else if code == 401 || code == 403 {
-        let _ = c.router.call(c"_on_refused_key", [id, key])
-        detail = text(c"auth: check API key")
+        refused_key(cfg,id,key)
+        detail = "auth: check API key"
     } else if reject(code) {
-        if l.fixed || source.eq(c"probe") {
-            let _ = c.db.call(c"record", [id, l.op, source, status, ms, chars, request_id])
-        }
-        let _ = c.host.call(c"warning", [text(c"reject model=%s op_class=%s status=%s payload_chars=%d detail=%s"), id, l.op, status, chars, log_detail])
-        detail = fmt(c"rejected (not retryable): {}", [detail])
-    } else if payload.get(c"_local_fault").truth() {
-        let _ = c.host.call(c"error", [text(c"local-fault model=%s op_class=%s ms=%.0f detail=%s (not counted against the model: this computer could not reach the provider)"), id, l.op, ms, log_detail])
+        if source == "probe" || fixed(op) { record(id,op,Sample { source,status,ms,chars,request_id:rid }) }
+        log_line(hide(key,"reject model=$id op_class=$op status=$status payload_chars=$chars detail=$logged"))
+        detail = "rejected (not retryable): $detail"
+    } else if res.network_fault || truth(get(res.payload,"_local_fault")) {
+        log_line(hide(key,"local-fault model=$id op_class=$op ms=${fixed_dec(ms,0)} detail=$logged (not counted against the model: this computer could not reach the provider)"))
     } else {
-        let _ = c.db.call(c"record", [id, l.op, source, status, ms, chars, request_id])
-        if code != 429 { failed(c, id, elapsed >= std.num.min(c.cfg.field(c"overload_p95_ms"), 950.0 * l.timeout)) }
-        let _ = c.host.call(c"warning", [text(c"transient model=%s op_class=%s status=%s ms=%.0f detail=%s"), id, l.op, status, ms, log_detail])
+        record(id,op,Sample { source,status,ms,chars,request_id:rid })
+        if code != 429 { failed(cfg,id,ms >= std.num.min(setting(cfg,"overload_p95_ms"),950.0*timeout_for(cfg,op,false))) }
+        log_line(hide(key,"transient model=$id op_class=$op status=$status ms=${fixed_dec(ms,0)} detail=$logged"))
     }
-    attempt(id, status, ms, detail, none, code)
+    attempt(id,status,ms,detail,code,.Null)
+}
+fn probe(cfg: std.json.Value,id: str,op: str,grant: f64,rid: str) -> Attempt needs { Platform,Store } {
+    let body = one("model",js(id))
+    put(mut body,"messages",probe_messages(op))
+    put(mut body,"max_tokens",ju(4096))
+    put(mut body,"temperature",ju(0))
+    put(mut body,"stream",jb(false))
+    dial(cfg,id,body,op,"probe",grant,rid)
 }

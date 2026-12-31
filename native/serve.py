@@ -8,7 +8,6 @@ import re
 import string
 import time as clock
 import uuid
-from types import SimpleNamespace
 from urllib.parse import quote
 
 from fastapi import Request
@@ -23,7 +22,7 @@ from model_mesh.opclass import (
 )
 from model_mesh.index import SCORE_RECENT_N, SCORE_WINDOW_S
 from model_mesh.quality import _PARAM_RE, _SIZE_WORDS, DEFAULT_TIER
-from model_mesh.router import hide_key, logger
+from model_mesh.router import Attempt, RouteResult, diagnostic_text, hide_key, logger
 from .build import _mesh
 
 
@@ -129,14 +128,16 @@ class Host:
 
     @staticmethod
     def detail(key, payload):
-        return hide_key(key, str(payload.get("error", payload.get("detail", ""))))[:200]
+        return diagnostic_text(key, payload.get("error", payload.get("detail", "")))[
+            :200
+        ]
 
     @staticmethod
     def fidelity_fields(body, key, payload):
         messages = body["messages"] or [{}]
         return (
-            hide_key(key, str(messages[0].get("content"))),
-            hide_key(key, str(messages[-1].get("content")))[-300:],
+            diagnostic_text(key, messages[0].get("content")),
+            diagnostic_text(key, messages[-1].get("content"))[-300:],
             hide_key(key, parse_content(payload) or ""),
         )
 
@@ -156,17 +157,34 @@ class Host:
         self.router.index.breaker_set(model, state="recovering")
 
     @staticmethod
-    def audit(model, op, size, excluded, attempts, ok, swept, reprobed):
+    def audit(
+        model,
+        op,
+        size,
+        excluded,
+        attempts,
+        ok,
+        swept,
+        reprobed,
+        request_id,
+        elapsed_ms,
+        probe_dial_count,
+        passed_probes,
+    ):
         service._record_exclusions(
             model,
             op,
             size,
-            SimpleNamespace(
+            RouteResult(
                 excluded=excluded,
-                attempts=attempts,
+                attempts=[Attempt(**record) for record in attempts],
                 ok=ok,
                 swept=swept,
                 reprobed=reprobed,
+                request_id=request_id,
+                elapsed_ms=elapsed_ms,
+                probe_dial_count=probe_dial_count,
+                passed_probes=passed_probes,
             ),
         )
 

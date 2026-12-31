@@ -191,6 +191,21 @@ def hide_key(key: str, text: str) -> str:
     return text.replace(key, "<key>") if key else text
 
 
+def diagnostic_text(key: str, value: object) -> str:
+    """Hide decoded strings before container repr escapes quotes and backslashes."""
+
+    def clean(item):
+        if isinstance(item, str):
+            return hide_key(key, item)
+        if isinstance(item, list):
+            return [clean(v) for v in item]
+        if isinstance(item, dict):
+            return {hide_key(key, k): clean(v) for k, v in item.items()}
+        return item
+
+    return hide_key(key, str(clean(value)))
+
+
 def _read_by(resp, deadline: float) -> bytes:
     """The whole body, or TimeoutError at the deadline. The timeout of a socket
     starts again with every byte, so a provider that sends blank lines while it
@@ -248,6 +263,39 @@ class RouteResult:
     refused: bool = False
     # The models left out for this request, and why.
     excluded: dict[str, str] = field(default_factory=dict)
+    request_id: Optional[str] = None
+    elapsed_ms: float = 0.0
+    probe_dial_count: int = 0
+    passed_probes: int = 0
+
+    def audit_fields(self) -> dict:
+        skips: dict[str, int] = {}
+        statuses: dict[str, int] = {}
+        # Failed probes already appear in attempts. Passing ones do not.
+        if self.passed_probes:
+            statuses[OK] = self.passed_probes
+        for attempt in self.attempts:
+            counts = skips if attempt.status.startswith("skipped-") else statuses
+            counts[attempt.status] = counts.get(attempt.status, 0) + 1
+        if self.ok:
+            category = "success"
+        elif "skipped-budget" in skips:
+            category = "budget_exhausted"
+        elif statuses:
+            category = "upstream_attempts_failed"
+        elif skips:
+            category = "locally_skipped"
+        else:
+            category = "no_attempts"
+        return {
+            "request_id": self.request_id,
+            "elapsed_ms": self.elapsed_ms,
+            "dial_count": sum(statuses.values()),
+            "probe_dial_count": self.probe_dial_count,
+            "skip_counts": skips,
+            "status_counts": statuses,
+            "terminal_category": category,
+        }
 
 
 class Router:
@@ -640,9 +688,13 @@ class Router:
                     "fidelity-fail model=%s op_class=%s source=%s "
                     "payload_chars=%d why=%s system=%.200r user_tail=%.300r "
                     "response=%.300r",
-                    model_id, op_class, source, payload_chars, why,
-                    hide_key(key, str(messages[0].get("content"))),
-                    hide_key(key, str(messages[-1].get("content")))[-300:],
+                    model_id,
+                    op_class,
+                    source,
+                    payload_chars,
+                    why,
+                    diagnostic_text(key, messages[0].get("content")),
+                    diagnostic_text(key, messages[-1].get("content"))[-300:],
                     hide_key(key, parse_content(payload) or ""),
                 )
                 self._fidelity_fail(model_id, op_class)
@@ -655,7 +707,9 @@ class Router:
             return payload, Attempt(model_id, OK, ms)
 
         status = f"http-{status_code}"
-        detail = hide_key(key, str(payload.get("error", payload.get("detail", ""))))[:200]
+        detail = diagnostic_text(key, payload.get("error", payload.get("detail", "")))[
+            :200
+        ]
         if status_code in GONE_CODES:
             self.index.mark_gone(model_id, status)
             self.index.record(model_id, op_class, source, status, ms, payload_chars,
@@ -723,6 +777,8 @@ class Router:
     def probe(
         self, model_id: str, op_class: str, messages: list[dict],
         timeout: Optional[float] = None,
+        *,
+        request_id: Optional[str] = None,
     ) -> Attempt:
         """Ask the test question."""
         body = {
@@ -735,6 +791,7 @@ class Router:
         return self.dial(
             model_id, body, op_class, source="probe",
             timeout=self.probe_timeout(op_class) if timeout is None else timeout,
+            request_id=request_id,
         )[1]
 
     def probe_verdict(
@@ -768,7 +825,9 @@ class Router:
         probe_messages: Optional[list[dict]] = None,
     ) -> RouteResult:
         """One request. Remembers for /health whether it failed because of the key."""
+        started = time.monotonic()
         result = self._route(candidates, body, op_class, probe_messages)
+        result.elapsed_ms = (time.monotonic() - started) * 1000.0
         self._failed_for_key = not result.ok and any(
             a.status in ("http-401", "http-403") for a in result.attempts)
         return result
@@ -782,8 +841,8 @@ class Router:
     ) -> RouteResult:
         """Three rounds within total_budget_s: the models in their order, then those that
         pass a test question now, then the rest."""
-        result = RouteResult(ok=False)
         request_id = uuid.uuid4().hex
+        result = RouteResult(ok=False, request_id=request_id)
         deadline = time.monotonic() + self.cfg.total_budget_s
 
         def _remaining() -> float:
@@ -870,10 +929,17 @@ class Router:
                     )
                     continue
                 tested += 1
-                att = self.probe(model_id, op_class, probe_messages,
-                                 timeout=min(self.probe_timeout(op_class),
-                                             probe_left))
+                att = self.probe(
+                    model_id,
+                    op_class,
+                    probe_messages,
+                    timeout=min(self.probe_timeout(op_class), probe_left),
+                    request_id=request_id,
+                )
+                if att.latency_ms is not None:
+                    result.probe_dial_count += 1
                 if att.status == OK:
+                    result.passed_probes += 1
                     fresh.append(model_id)
                     continue
                 result.attempts.append(att)

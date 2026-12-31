@@ -1,165 +1,168 @@
 // SPDX-License-Identifier: Apache-2.0
 namespace mesh
 
-priv fn valid(body: Py) -> bool needs { Python } {
-    if !Python.is_dict(body) { return false }
-    let messages = body.get(c"messages")
-    if !Python.is_list(messages) { return false }
-    for i in 0..messages.len() {
-        if !Python.is_dict(messages.at(i)) { return false }
+fn reply(code: u16,data: std.json.Value) -> http.Response {
+    http.Response { status:code,content_type:"application/json",headers:"",body:.Text(data.encode()) }
+}
+fn problem(code: u16,message: str,move evidence: std.json.Value) -> http.Response {
+    let error = one("message",js(message))
+    put(mut error,"type",js("model_mesh"))
+    let out = one("error",move error)
+    for k in keys(evidence) { put(mut out,k,remove(mut evidence,k)) }
+    reply(code,out)
+}
+priv fn describe(a: std.json.Value) -> str {
+    let id = field(a,"model_id")
+    let status = field(a,"status")
+    let detail = field(a,"detail")
+    "$id: $status $detail"
+}
+priv fn quote_model(id: str) -> str {
+    let out = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b > 32 && b < 127 { out.push(id[i..i+1]) } else { out.push("%"); std.text.push_hex_u64_upper(mut out,b.to_u64(),2) }
     }
+    out
+}
+priv fn answer(data: std.json.Value,stream: bool,move headers: str) -> http.Response {
+    http.Response { status:200,content_type:if stream { "text/event-stream; charset=utf-8" } else { "application/json" },headers:move headers,body:.Text(if stream { events(data) } else { data.encode() }) }
+}
+priv fn valid(body: std.json.Value) -> bool {
+    let .Some(messages) = body.get_view("messages") else { return false }
+    if !messages.is_array() { return false }
+    for i in 0..messages.len() { if messages.at_view(i) is .Some(m) { if !m.is_object() { return false } } }
     true
 }
-priv fn problem(c: Context, code: u64, message: Py, evidence: Py) -> Py needs { Python } {
-    c.host.call(c"problem", [integer(code), message, evidence])
-}
-priv fn operation(alias: Py) -> Py needs { Python } {
-    alias.call(c"get", [text(c"op_class"), text(c"chat")])
-}
-priv fn describe(a: Py) -> Py needs { Python } {
-    fmt(c"{}: {} {}", [a.get(c"model_id"), a.get(c"status"), a.get(c"detail")])
-}
-
-// Nothing reaches a streaming client until the answer passes the lane's check.
-priv fn events(c: Context, answer: Py) -> Py needs { Python } {
-    let head = answer.call(c"copy", [])
-    head.put(c"object", text(c"chat.completion.chunk"))
-    let usage = head.call(c"pop", [text(c"usage"), Python.nothing()])
-    let chunks = Python.list()
-    let endings = Python.list()
-    let choices = answer.get(c"choices")
-    for i in 0..choices.len() {
-        let choice = choices.at(i)
-        let delta = c.host.call(c"without_nulls", [choice.get(c"message")])
-        let calls = delta.get(c"tool_calls")
-        if calls.truth() {
-            let indexed = Python.list()
-            for j in 0..calls.len() {
-                let item = Python.dict()
-                item.put(c"index", integer(j))
-                let _ = item.call(c"update", [calls.at(j)])
-                indexed.push(item)
-            }
-            delta.put(c"tool_calls", indexed)
-        }
-        let chunk = Python.dict()
-        chunk.put(c"index", integer(i))
-        chunk.put(c"delta", delta)
-        chunk.put(c"finish_reason", Python.nothing())
-        chunks.push(chunk)
-        let end = Python.dict()
-        end.put(c"index", integer(i))
-        end.put(c"delta", Python.dict())
-        let reason = choice.get(c"finish_reason")
-        end.put(c"finish_reason", if reason.truth() { reason } else { text(c"stop") })
-        endings.push(end)
+fn chat(cfg: std.json.Value,move body: std.json.Value) -> http.Response needs { Platform,Store,Audit } {
+    if !valid(body) { return problem(400,"the request must be a JSON object with a list of messages",obj()) }
+    let name = get(body,"model")
+    let model = if truth(name) { py_str(name).trim() } else { "" }
+    let alias = get(get(cfg,"aliases"),model)
+    let stream = truth(remove(mut body,"stream"))
+    let _ = remove(mut body,"stream_options")
+    let error = key_error(cfg)
+    if !error.is_empty() { return problem(503,error,obj()) }
+    if alias.is_null() {
+        let a = dial(cfg,model,body,"generic","request",timeout_for(cfg,"generic",false),"")
+        if a.ok { return answer(a.answer,stream,"") }
+        let message = describe(a.record)
+        return problem(if reject(a.code) { 400 } else { 502 },message,one("attempt",move a.record))
     }
-    head.put(c"choices", chunks)
-    let first = c.host.call(c"dumps", [head])
-    head.put(c"choices", endings)
-    head.put(c"usage", usage)
-    fmt(c"data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", [first, c.host.call(c"dumps", [head])])
-}
-priv fn success(c: Context, answer: Py, stream: bool, headers: Py) -> Py needs { Python } {
-    if stream { return c.host.call(c"stream", [events(c, answer), headers]) }
-    c.host.call(c"json_reply", [answer, integer(200), headers])
-}
-
-@export("mesh_chat") pub fn chat(host: Py, body: Py) -> Py needs { Python } {
-    let c = context(host)
-    let evidence = Python.dict()
-    if !valid(body) {
-        return problem(c, 400, text(c"the request must be a JSON object with a list of messages"), evidence)
+    let p = provider(cfg)
+    if live_models(p).is_empty() {
+        let list = catalog(cfg,30.0)
+        if !list.error.is_empty() { return problem(503,"the provider's model list can not be read: ${list.error}: ${list.detail}",obj()) }
+        let _ = sync_catalog(p,list.models)
     }
-    let model = host.call(c"model_name", [body.get(c"model")])
-    let alias = host.attr(c"aliases").call(c"get", [model])
-    let stream = body.call(c"pop", [text(c"stream"), Python.nothing()]).truth()
-    let _ = body.call(c"pop", [text(c"stream_options"), Python.nothing()])
-    let error = host.call(c"key_error", [])
-    if !error.none() { return problem(c, 503, error, evidence) }
-    let headers = Python.dict()
-    if alias.none() {
-        let l = lane(c, text(c"generic"))
-        let a = dial(l, model, body, text(c"request"), l.timeout, Python.nothing())
-        if a.ok { return success(c, a.answer, stream, headers) }
-        evidence.put(c"attempt", a.record)
-        return problem(c, if reject(a.code) { 400 } else { 502 }, describe(a.record), evidence)
-    }
-    let provider = host.attr(c"provider")
-    if !c.db.call(c"live_models", [provider]).truth() {
-        let catalog = host.call(c"catalog", [integer(30)])
-        if !catalog.at(0).none() {
-            return problem(c, 503, fmt(c"the provider's model list can not be read: {}: {}", [catalog.at(0), catalog.at(1)]), evidence)
-        }
-        let _ = c.db.call(c"sync_catalog", [provider, catalog.at(1)])
-    }
-    let pool = candidates(c, alias)
-    if !pool.truth() {
-        return problem(c, 503, fmt(c"no model in the provider's list fits {}: check its include and exclude patterns", [model]), evidence)
-    }
+    let pool = candidates(cfg,alias)
+    if pool.is_empty() { return problem(503,"no model in the provider's list fits $model: check its include and exclude patterns",obj()) }
     let op = operation(alias)
-    let r = route(lane(c, op), pool, body)
-    let ok = !r.answer.none()
-    Python.set_attr(c.router, c"_failed_for_key", Python.boolean(!ok && r.auth))
-    let _ = host.call(c"audit", [model, op, integer(pool.len()), r.excluded, r.attempts,
-        Python.boolean(ok), Python.boolean(r.swept), Python.boolean(r.reprobed)])
-    if ok {
-        headers.put(c"x-mesh-routed-model", host.call(c"quote", [r.model]))
-        headers.put(c"x-mesh-attempts", fmt(c"{}", [integer(r.attempts.len())]))
-        return success(c, r.answer, stream, headers)
+    let start = mono()
+    let r = route(cfg,pool,body,op)
+    let elapsed = (mono()-start)*1000.0
+    let failed = r.answer.is_null() && r.auth
+    shared { mut s => s.key_failure = failed }
+    audit(cfg,"exclusions",outcome(r,model,op,pool.len(),elapsed))
+    if !r.answer.is_null() {
+        return answer(r.answer,stream,"x-mesh-routed-model: ${quote_model(r.model)}\r\nx-mesh-attempts: ${r.attempts.len()}\r\n")
     }
-    let first = if r.attempts.truth() { describe(r.attempts.at(0)) } else { text(c"all rest") }
-    evidence.put(c"op_class", op)
-    evidence.put(c"reprobed", Python.boolean(r.reprobed))
-    evidence.put(c"models_tried", r.attempts)
-    problem(c, if r.refused { 400 } else { 503 }, fmt(c"every model failed for {}. First {}", [model, first]), evidence)
+    let first = if r.attempts.len() > 0 { describe(at(r.attempts,0)) } else { "all rest" }
+    let evidence = one("op_class",js(op))
+    put(mut evidence,"reprobed",jb(r.reprobed))
+    put(mut evidence,"models_tried",move r.attempts)
+    problem(if r.refused { 400 } else { 503 },"every model failed for $model. First $first",move evidence)
 }
-
-@export("mesh_health") pub fn health(host: Py) -> Py needs { Python } {
-    let c = context(host)
-    let problems = Python.dict()
-    let degraded = Python.dict()
-    let catalog = host.call(c"catalog", [decimal(10.0)])
-    if !catalog.at(0).none() {
-        problems.put(c"catalog", fmt(c"unreachable: {}", [catalog.at(0)]))
-    } else if c.router.call(c"key_refused", []).truth() {
-        problems.put(c"key", text(c"the provider refused it in the last request"))
-    }
-    let now = c.now()
-    let aliases = host.attr(c"aliases")
-    let names = host.call(c"keys", [aliases])
-    let window = host.field(c"window")
-    for i in 0..names.len() {
-        let name = names.at(i)
-        let alias = aliases.call(c"get", [name])
-        let pool = candidates(c, alias)
-        let l = lane(c, operation(alias))
-        let eligible = false
-        for j in 0..pool.len() {
-            if exclusion(l, pool.at(j)).none() { eligible = true; break }
-        }
+fn health(cfg: std.json.Value) -> http.Response needs { Platform,Store } {
+    let problems = obj()
+    let degraded = obj()
+    let list = catalog(cfg,10.0)
+    if !list.error.is_empty() { put(mut problems,"catalog",js("unreachable: ${list.error}")) }
+    else if key_refused(api_key(cfg)) { put(mut problems,"key",js("the provider refused it in the last request")) }
+    let t = now()
+    let aliases = get(cfg,"aliases")
+    for name in keys(aliases) {
+        let alias = get(aliases,name)
+        let op = operation(alias)
+        let pool = candidates(cfg,alias)
+        let eligible = for id in pool {
+            if exclusion(cfg,id,op,score(id,op)).is_empty() { break true }
+        } else { false }
         if eligible { continue }
         let last = 0.0
-        for j in 0..pool.len() {
-            last = std.num.max(last, c.db.call(c"last_success_ts", [pool.at(j), l.op]).num())
-        }
-        if now - last <= window {
-            Python.put(degraded, name, fmt(c"no admitted candidate; last ok {:.0f}s ago (sweep backstop serving)", [decimal(now - last)]))
-            continue
-        }
         let tried = 0.0
-        for j in 0..pool.len() {
-            tried = std.num.max(tried, c.db.call(c"last_sample_ts", [pool.at(j), l.op]).num())
-        }
-        if now - tried > window {
-            Python.put(degraded, name, fmt(c"no admitted candidate and no traffic in {:.0f}s (idle, servability unknown)", [decimal(window)]))
-        } else {
-            Python.put(problems, name, fmt(c"cannot serve: attempts in the last {:.0f}s, none succeeded, and no eligible candidate", [decimal(window)]))
-        }
+        for id in pool { last = std.num.max(last,last_success_ts(id,op)); tried = std.num.max(tried,last_sample_ts(id,op)) }
+        if t-last <= 1800.0 { put(mut degraded,name,js("no admitted candidate; last ok ${fixed_dec(t-last,0)}s ago (sweep backstop serving)")) }
+        else if t-tried > 1800.0 { put(mut degraded,name,js("no admitted candidate and no traffic in 1800s (idle, servability unknown)")) }
+        else { put(mut problems,name,js("cannot serve: attempts in the last 1800s, none succeeded, and no eligible candidate")) }
     }
-    let result = Python.dict()
-    result.put(c"status", if problems.truth() { text(c"unhealthy") } else if degraded.truth() { text(c"degraded") } else { text(c"healthy") })
-    if problems.truth() { result.put(c"problems", problems) }
-    if problems.truth() || degraded.truth() { result.put(c"degraded", degraded) }
-    host.call(c"json_reply", [result, if problems.truth() { integer(503) } else { integer(200) }, Python.dict()])
+    let bad = truth(problems)
+    let out = one("status",js(if bad { "unhealthy" } else if truth(degraded) { "degraded" } else { "healthy" }))
+    if bad { put(mut out,"problems",move problems) }
+    if bad || truth(degraded) { put(mut out,"degraded",move degraded) }
+    reply(if bad { 503 } else { 200 },out)
+}
+fn models(cfg: std.json.Value,mesh: bool) -> std.json.Value needs { Platform,Store } {
+    let p = provider(cfg)
+    let live = live_models(p)
+    if mesh {
+        let out = one("live",strings(live))
+        put(mut out,"count",ju(live.len()))
+        put(mut out,"breaker",breaker_all())
+        return out
+    }
+    let data = arr()
+    let aliases = keys(get(cfg,"aliases"))
+    for i in 0..(aliases.len()+live.len()) {
+        let alias = i < aliases.len()
+        let item = one("id",if alias { js(aliases[i]) } else { js(live[i-aliases.len()]) })
+        put(mut item,"object",js("model"))
+        put(mut item,"owned_by",if alias { js("model-mesh") } else { js(p) })
+        push(mut data,move item)
+    }
+    let out = one("object",js("list"))
+    put(mut out,"data",move data)
+    out
+}
+fn status_page(cfg: std.json.Value) -> std.json.Value needs { Platform,Store } {
+    let aliases = get(cfg,"aliases")
+    let all = obj()
+    for name in keys(aliases) {
+        let alias = get(aliases,name)
+        let op = operation(alias)
+        let pool = candidates(cfg,alias)
+        let excluded = obj()
+        let order = rank(cfg,pool,op,Vec.filled<bool>(pool.len(),false),false,mut excluded)
+        let ranking = arr()
+        let top = arr()
+        for m in order { push(mut ranking,js(m.id)); if top.len() < 10 { push(mut top,js(m.id)) } }
+        let scores = obj()
+        let inputs = obj()
+        for id in pool {
+            let s = score(id,op)
+            let item = one("tier",ju(tier(cfg,id)))
+            let label = match bucket(cfg,s) { 0 => "healthy",1 => "overloaded",2 => "unknown",_ => "failing" }
+            put(mut item,"bucket",js(label))
+            put(mut inputs,id,move item)
+            if !s.is_null() { put(mut scores,id,move s) }
+        }
+        let a = one("op_class",js(op))
+        put(mut a,"pool_size",ju(pool.len()))
+        put(mut a,"ranking",move top)
+        put(mut a,"ranking_all",move ranking)
+        put(mut a,"max_candidates",.Null)
+        put(mut a,"scores",move scores)
+        put(mut a,"rank_inputs",move inputs)
+        put(mut a,"excluded_by",tally(excluded))
+        put(mut a,"excluded",move excluded)
+        let times = one("request_timeout_s",jn(timeout_for(cfg,op,false)))
+        put(mut times,"probe_timeout_s",jn(timeout_for(cfg,op,true)))
+        put(mut times,"latency_ceiling_ms",jn(ceiling(cfg,op)))
+        put(mut a,"timeouts",move times)
+        put(mut all,name,move a)
+    }
+    let out = one("aliases",move all)
+    put(mut out,"breaker",breaker_all())
+    put(mut out,"quota",quota_all())
+    out
 }

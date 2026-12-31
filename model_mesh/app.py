@@ -481,6 +481,7 @@ def _record_exclusions(alias: str, op_class: str, pool_size: int,
             "attempts": len(result.attempts),
             "swept": result.swept,
             "reprobed": result.reprobed,
+            **result.audit_fields(),
         })
     except OSError:
         logger.exception("exclusions audit write failed")

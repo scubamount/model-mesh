@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace mesh
+
+@derive(Copy) struct Rest { level: u64 = 0, until: f64 = 0.0, armed: f64 = 0.0, struck: bool = false }
+struct Shared {
+    pause: f64 = 0.0, refused: Option<str> = .None, key_failure: bool = false,
+    quota: Map<str,Rest>, fidelity: Map<str,Rest>
+}
+fn init_shared() needs { Platform } {
+    Platform.set_shared(std.hot.box_new_shared(Shared { quota:Map.new<str,Rest>(),fidelity:Map.new<str,Rest>() }))
+}
+fn shared<T>(f: (mut Shared) -> T) -> T needs { Platform } {
+    let id = Platform.lock()
+    defer Platform.unlock(0)
+    std.hot.with_box_mut<Shared,T>(id,f)
+}
+fn key_is_new(key: str) -> bool needs { Platform } {
+    shared { mut s => if s.refused is .Some(old) { old != key } else { false } }
+}
+fn key_refused(key: str) -> bool needs { Platform } {
+    shared { mut s => s.key_failure && (s.refused.is_none() || s.refused == .Some(key.clone())) }
+}
+fn refused_key(cfg: std.json.Value,id: str,key: str) needs { Platform, Store } {
+    let changed = shared { mut s =>
+        if s.refused == .Some(key.clone()) { false } else { s.refused = .Some(key.clone()); true }
+    }
+    if changed { end_auth_rests() }
+    let cd = setting(cfg,"auth_cooldown_s")
+    breaker_set(id,"auth",0,cd,now()+cd)
+}
+fn quota_left(id: str) -> f64 needs { Platform } {
+    let until = shared { mut s => if s.quota.get_view(id) is .Some(q) { q.until } else { 0.0 } }
+    std.num.max(0.0,until-now())
+}
+fn quota_all() -> std.json.Value needs { Platform } {
+    let t = now()
+    shared { mut s =>
+        let out = obj()
+        for id in s.quota.keys_view() {
+            if s.quota.get_view(id) is .Some(q) {
+                let item = one("level",ju(q.level))
+                put(mut item,"cooldown_left_s",jn((std.num.max(0.0,q.until-t)*10.0).round_ties_even()/10.0))
+                put(mut out,id,move item)
+            }
+        }
+        move out
+    }
+}
+fn quota_hit(cfg: std.json.Value,id: str,retry: f64) needs { Platform } {
+    let t = now()
+    let pause = std.num.min(if retry < 0.0 { setting(cfg,"provider_pause_default_s") } else { retry }, setting(cfg,"provider_pause_max_s"))
+    let (window,level) = shared { mut s =>
+        let q = s.quota.remove(id) ?? Rest {}
+        if retry >= 0.0 {
+            q.until = std.num.max(q.until,t+std.num.max(retry,setting(cfg,"quota_cooldown_floor_s")))
+        } else if q.until <= t {
+            let cd = setting(cfg,"quota_backoff_base_s")
+            for _i in 0..q.level { cd *= 2.0 }
+            let cap = setting(cfg,"quota_backoff_max_s")
+            if cd < cap { q.level += 1 }
+            q.until = t + std.num.min(cd,cap)
+        }
+        let info = (q.until-t,q.level)
+        s.quota.insert(id.clone(),move q)
+        s.pause = std.num.max(s.pause,t+pause)
+        info
+    }
+    let ra = if retry < 0.0 { "None" } else { python_float(retry) }
+    log_line("quota-cooldown model=$id window=${fixed_dec(window,1)}s level=$level (retry-after=$ra)")
+    log_line("provider-pause armed: 429 on $id, window=${fixed_dec(pause,1)}s (retry-after=$ra)")
+}
+fn python_float(x: f64) -> str {
+    if x.round_ties_even() == x { fixed_dec(x,1) } else { jn(x).encode() }
+}
+fn rest_key(id: str,op: str) -> str { "${id.len()}:$id$op" }
+fn fidelity_failed(cfg: std.json.Value,id: str,op: str) needs { Platform } {
+    let t = now()
+    let key = rest_key(id,op)
+    shared { mut s =>
+        let q = s.fidelity.remove(key) ?? Rest {}
+        if q.until <= t {
+            if q.struck {
+                let cd = setting(cfg,"fidelity_cooldown_base_s")
+                let cap = setting(cfg,"fidelity_cooldown_max_s")
+                for _i in 0..q.level { if cd >= cap { break }; cd *= 2.0 }
+                q.level += 1
+                q.armed = t
+                q.until = t + std.num.min(cd,cap)
+            }
+            q.struck = true
+        }
+        s.fidelity.insert(key.clone(),move q)
+    }
+}
+fn fidelity_rest(id: str,op: str) -> bool needs { Platform,Store } {
+    let key = rest_key(id,op)
+    let armed = shared { mut s => if s.fidelity.get_view(key) is .Some(q) { q.armed } else { 0.0 } }
+    if armed == 0.0 { return false }
+    let last = last_success_ts(id,op)
+    let t = now()
+    shared { mut s =>
+        if s.fidelity.get_view(key) is .Some(q) {
+            if q.armed > 0.0 && q.until > t && last <= q.armed { return true }
+        }
+        let _ = s.fidelity.remove(key)
+        false
+    }
+}
+fn success(id: str,op: str) needs { Platform,Store } {
+    let prev = field(breaker_get(id),"state")
+    breaker_set(id,"healthy",0,0.0,0.0)
+    if prev != "healthy" { log_line("breaker-transition model=$id $prev->healthy") }
+    let cleared = shared { mut s =>
+        let _ = s.fidelity.remove(rest_key(id,op))
+        s.quota.remove(id).is_some()
+    }
+    if cleared { log_line("quota-cooldown model=$id cleared (success)") }
+}

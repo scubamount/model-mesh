@@ -1,0 +1,175 @@
+namespace mesh
+
+priv fn model_word(s: str, i: u64) -> bool {
+    i < s.len() && (s.byte(i) == 95 || std.text.is_alphanumeric(s.decode_char(i).c))
+}
+
+priv fn size_word(word: str) -> u64 {
+    match word {
+        "ultra" | "xxl" => 5,
+        "super" | "large" | "xl" => 4,
+        "medium" | "mid" => 3,
+        "mini" | "small" | "lite" | "flash" | "xs" => 2,
+        "nano" | "tiny" | "micro" => 1,
+        _ => 0,
+    }
+}
+
+priv fn inferred_tier(id: str) -> u64 {
+    let s = std.text.lower(id)
+    let words = 0u64
+    let largest = -1.0
+    let i = 0u64
+    while i < s.len() {
+        if !model_word(s, i) {
+            i = i + s.decode_char(i).len
+            continue
+        }
+        let start = i
+        // Only a whole parameter token counts. The active part in 550b-a55b is not one.
+        if std.text.is_ascii_digit(s.byte(i)) {
+            let end = s.skip_bytes(i, std.text.is_ascii_digit)
+            if end + 1 < s.len() && s.byte(end) == 46 && std.text.is_ascii_digit(s.byte(end + 1)) {
+                end = s.skip_bytes(end + 1, std.text.is_ascii_digit)
+            }
+            if end < s.len() && s.byte(end) == 98 && !model_word(s, end + 1) {
+                largest = std.num.max(largest, std.num.parse_f64(s[start..end]) ?? 0.0)
+                i = end + 1
+                continue
+            }
+        }
+        while model_word(s, i) { i = i + s.decode_char(i).len }
+        if largest < 0.0 { words = std.num.max(words, size_word(s[start..i])) }
+    }
+    if largest >= 100.0 { return 5 }
+    if largest >= 45.0 { return 4 }
+    if largest >= 18.0 { return 3 }
+    if largest >= 7.0 { return 2 }
+    if largest >= 0.0 { return 1 }
+    if words > 0 { words } else { 3 }
+}
+
+fn tier(cfg: std.json.Value, id: str) -> u64 {
+    if cfg.get_view("router") is .Some(router) {
+        if router.get_view("tier_overrides") is .Some(overrides) {
+            if overrides.get_view(id) is .Some(value) {
+                let n = value.as_f64() ?? (std.num.parse_f64(string(value)) ?? 3.0)
+                return std.num.clamp(n, 1.0, 5.0).to_u64()
+            }
+        }
+    }
+    inferred_tier(id)
+}
+
+fn bucket(cfg: std.json.Value, score: std.json.Value) -> u64 {
+    if score.is_null() { return 2 }
+    if num(score, "success_rate") <= 0.0 { return 3 }
+    if cfg.get_view("router") is .Some(router) {
+        if num(score, "p95_ms") >= num(router, "overload_p95_ms") { return 1 }
+    }
+    0
+}
+
+// An unterminated bracket is a literal. A closing bracket can itself be the first member.
+priv fn class_match(p: str, start: u64, c: u32) -> (bool, u64) {
+    let i = start + 1
+    let negate = i < p.len() && p.byte(i) == 33
+    if negate { i = i + 1 }
+    let first = i
+    let hit = false
+    while i < p.len() {
+        if i > first && p.byte(i) == 93 { return (hit != negate, i + 1) }
+        let lo = p.decode_char(i)
+        i = i + lo.len
+        if i + 1 < p.len() && p.byte(i) == 45 && p.byte(i + 1) != 93 {
+            let hi = p.decode_char(i + 1)
+            i = i + 1 + hi.len
+            if c >= lo.c && c <= hi.c { hit = true }
+        } else if c == lo.c { hit = true }
+    }
+    (c == 91, start + 1)
+}
+
+priv fn glob_match(p: str, s: str) -> bool {
+    let i = 0u64
+    let j = 0u64
+    let resume = 0u64
+    let consumed = 0u64
+    while j < s.len() {
+        let ch = s.decode_char(j)
+        if i < p.len() {
+            let token = p.decode_char(i)
+            if token.c == 42 {
+                i = i + 1
+                resume = i
+                consumed = j
+                continue
+            }
+            let step = if token.c == 91 { class_match(p, i, ch.c) }
+                       else { (token.c == 63 || token.c == ch.c, i + token.len) }
+            if step.0 {
+                i = step.1
+                j = j + ch.len
+                continue
+            }
+        }
+        // Retry just the last star, consuming one more scalar, including a slash.
+        if resume == 0 { return false }
+        consumed = consumed + s.decode_char(consumed).len
+        j = consumed
+        i = resume
+    }
+    while i < p.len() && p.byte(i) == 42 { i = i + 1 }
+    i == p.len()
+}
+
+priv fn matches_any(patterns: std.json.Value, id: str) -> bool {
+    for i in 0..patterns.len() {
+        let .Some(item) = patterns.at_view(i) else { continue }
+        let .Some(text) = item.as_str_view() else { continue }
+        let p = std.text.lower(text)
+        if id.contains(p) || ((p.contains("*") || p.contains("?") || p.contains("[")) && glob_match(p, id)) {
+            return true
+        }
+    }
+    false
+}
+
+fn matches_alias(alias: std.json.Value, id: str) -> bool {
+    let name = std.text.lower(id)
+    if alias.get_view("include") is .Some(patterns) {
+        if patterns.len() > 0 && !matches_any(patterns, name) { return false }
+    }
+    if alias.get_view("exclude") is .Some(patterns) {
+        if matches_any(patterns, name) { return false }
+    }
+    true
+}
+
+test "size tokens outrank words and active parameter suffixes do not count" {
+    let cfg = parse(r#"{"router":{"tier_overrides":{"x":12,"X":0}}}"#)
+    assert tier(cfg, "x") == 5
+    assert tier(cfg, "X") == 1
+    assert tier(cfg, "mini-45B-8b-a120b") == 4
+    assert tier(cfg, "ultra-6.9b") == 1
+    assert tier(cfg, "nano-8b_suffix") == 1
+    assert tier(cfg, "tiny-large") == 4
+    assert tier(cfg, "version-2.1-flashing") == 3
+}
+
+test "availability distinguishes slow answers from absent evidence and failures" {
+    let cfg = parse(r#"{"router":{"overload_p95_ms":40}}"#)
+    assert bucket(cfg, .Null) == 2
+    assert bucket(cfg, parse(r#"{"success_rate":0,"p95_ms":40}"#)) == 3
+    assert bucket(cfg, parse(r#"{"success_rate":1,"p95_ms":40}"#)) == 1
+    assert bucket(cfg, parse(r#"{"success_rate":1,"p95_ms":39}"#)) == 0
+}
+
+test "alias patterns accept substrings or whole globs and exclusions win" {
+    let alias = parse(r#"{"include":["*M[1-3]?","chat"],"exclude":["slow","*[!a]3?"]}"#)
+    assert matches_alias(alias, "a/m2X")
+    assert matches_alias(alias, "abcCHATv2")
+    assert !matches_alias(alias, "a/m3x")
+    assert !matches_alias(alias, "slowCHAT")
+    assert !matches_alias(alias, "a/m2xy")
+}

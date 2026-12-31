@@ -1,0 +1,272 @@
+namespace mesh
+
+priv fn default_settings(state: str) -> std.json.Value {
+    let cfg = parse(r#"{
+        "router": {
+            "breaker_threshold": 3, "breaker_cooldown_s": 30, "breaker_cooldown_max_s": 300,
+            "provider_pause_default_s": 5, "provider_pause_max_s": 60,
+            "quota_backoff_base_s": 1, "quota_backoff_max_s": 1800, "quota_cooldown_floor_s": 10,
+            "max_attempts": 8, "reprobe_top_n": 4, "sweep_on_total_miss": true, "sweep_max_models": 12,
+            "request_timeout_s": 90, "probe_timeout_s": 45,
+            "request_timeout_s_by_op_class": {"consolidation":135,"reflect":135,"retain":135},
+            "probe_timeout_s_by_op_class": {"consolidation":100,"reflect":100,"retain":100},
+            "min_success_rate": 0.5, "min_samples_for_floor": 4, "min_failures_for_thin_floor": 2,
+            "min_useful_dial_s": 12, "fidelity_cooldown_base_s": 60, "fidelity_cooldown_max_s": 900,
+            "max_p95_ms_for_eligibility": 75000, "total_budget_s": 280, "overload_p95_ms": 20000,
+            "auth_cooldown_s": 300, "tier_overrides": {}
+        },
+        "discovery": {"max_probes_per_pass":25,"probe_top_n":6},
+        "scoring": {"enabled":false,"interval_s":1800,"startup_delay_s":10,"probe_top_n":6}
+    }"#)
+    put(mut cfg, "db_path", move js(std.path.join(state, "mesh.db")))
+    let listen = obj()
+    let loopback = std.text.join(["127", "0", "0", "1"], ".")
+    put(mut listen, "host", move js(loopback))
+    put(mut listen, "port", move ju(8002))
+    put(mut cfg, "listen", move listen)
+    let provider = obj()
+    put(mut provider, "name", move js("nim"))
+    let host = std.text.join(["integrate", "api", "nvidia", "com"], ".")
+    put(mut provider, "base_url", move js("https://$host/v1"))
+    put(mut provider, "api_key_env", move js("NVIDIA_API_KEY"))
+    put(mut cfg, "provider", move provider)
+    let non_text = parse(r#"[
+        "vl-","-vl","-vision","vila","fuyu","kosmos","neva","deplot","nvclip","clip","florence",
+        "paddle","ocr","-parse","depth","dust3r","segment","optical","molmo","cosmos",
+        "asr","tts","speech","riva","parakeet","canary","audio","-stt","whisper","transcribe","realtime",
+        "diffusion","stable-","sana","flux","-video","consistory","edify","image","dall-e","sora-",
+        "embed","rerank","-rank","retriever","genrm","reward","-bge","bge-",
+        "safety","guard","shield","topic-control","jailbreak","moderation",
+        "bio","protein","esm","dna","chem","molmim","diffdock","alphafold","palmyra-med","palmyra-fin",
+        "weather","earth","gliner","starcoder"
+    ]"#)
+    let aliases = obj()
+    for op in ["chat", "retain", "consolidation", "reflect", "evolve"] {
+        let alias = obj()
+        put(mut alias, "op_class", move js(op))
+        put(mut alias, "include", move arr())
+        let exclude = non_text.clone()
+        if op != "chat" && op != "evolve" { push(mut exclude, move js("reasoning")) }
+        put(mut alias, "exclude", move exclude)
+        put(mut aliases, "auto/$op", move alias)
+    }
+    put(mut cfg, "aliases", move aliases)
+    cfg
+}
+
+priv fn settings_error(message: str) -> std.json.Value {
+    let result = obj()
+    put(mut result, "error", move js("config.yaml: $message"))
+    result
+}
+
+// Resolve aliases with a shared expansion limit, including recursive references.
+priv fn yaml_value(doc: yaml.Doc, node: yaml.NodeId, depth: u64, mut budget: u64) -> Option<std.json.Value> {
+    if depth > 128 || budget == 0 { return .None }
+    budget = budget - 1
+    let .Some(id) = doc.resolve(node) else { return .None }
+    if doc.kind(id) == .Scalar {
+        if doc.is_null(id) { return .Some(.Null) }
+        if doc.as_bool(id) is .Some(b) { return .Some(jb(b)) }
+        if doc.as_i64(id) is .Some(n) { return .Some(std.json.Value.from_i64(n)) }
+        if doc.as_f64(id) is .Some(n) {
+            if !n.is_finite() { return .None }
+            return .Some(jn(n))
+        }
+        let .Some(text) = doc.as_str(id) else { return .None }
+        return .Some(.Str(text))
+    }
+    let mapping = doc.kind(id) == .Map
+    if !mapping && doc.kind(id) != .Seq { return .None }
+    let result = if mapping { obj() } else { arr() }
+    let next = doc.first_child(id)
+    while next is .Some(child) {
+        if mapping {
+            if doc.kind(child) != .Scalar { return .None }
+            let .Some(k) = doc.as_str(child) else { return .None }
+            let .Some(v) = doc.next_child(id, child) else { return .None }
+            let .Some(item) = yaml_value(doc, v, depth + 1, mut budget) else { return .None }
+            put(mut result, k, move item)
+            next = doc.next_child(id, v)
+        } else {
+            let .Some(item) = yaml_value(doc, child, depth + 1, mut budget) else { return .None }
+            push(mut result, move item)
+            next = doc.next_child(id, child)
+        }
+    }
+    .Some(result)
+}
+
+priv fn merge_settings(mut base: std.json.Value, overlay: std.json.Value) {
+    for k in keys(overlay) {
+        let .Some(value) = overlay.get_view(k) else { continue }
+        if value.is_object() {
+            let old = get(base, k)
+            if old.is_object() {
+                merge_settings(mut old, value)
+                put(mut base, k, move old)
+                continue
+            }
+        }
+        put(mut base, k, move value.to_owned())
+    }
+}
+
+priv fn load_settings(state: str, text: str) -> std.json.Value {
+    if text.trim_view().is_empty() { return default_settings(state) }
+    let doc = yaml.parse(text) catch {
+        yaml.Error { line, col, msg, .. } => { return settings_error("$line:$col: $msg") }
+    }
+    let cfg = default_settings(state)
+    let .Some(root) = doc.root_id() else { return cfg }
+    if doc.is_null(root) { return cfg }
+    let budget = 100000u64
+    let .Some(user) = yaml_value(doc, root, 0, mut budget) else { return settings_error("invalid or oversized settings") }
+    if !user.is_object() { return settings_error("expected a mapping") }
+    merge_settings(mut cfg, user)
+    for section in ["router", "listen", "discovery", "scoring", "provider", "aliases"] {
+        let .Some(value) = cfg.get_view(section) else { return settings_error("missing $section") }
+        if !value.is_object() { return settings_error("$section must be a mapping") }
+    }
+    let listen = remove(mut cfg, "listen")
+    let .Str(host) = get(listen, "host") else { return settings_error("listen.host must be text") }
+    if host.contains("\0") { return settings_error("listen.host contains a null byte") }
+    let port = get(listen, "port")
+    let invalid = "listen.port must be a number from 0 to 65535"
+    let n = if port is .Str(text) {
+        let parsed = std.num.parse_i64(text.trim()) catch { _ => { return settings_error(invalid) } }
+        parsed.to_f64()
+    } else {
+        let .Some(value) = port.as_f64() else { return settings_error(invalid) }
+        value
+    }
+    if n <= -1.0 || n >= 65536.0 { return settings_error(invalid) }
+    put(mut listen, "port", ju(n.to_i64().to_u64()))
+    put(mut cfg, "listen", move listen)
+    let aliases = remove(mut cfg, "aliases")
+    for k in keys(aliases) {
+        let .Some(alias) = aliases.get_view(k) else { continue }
+        if alias.is_null() {
+            let _ = remove(mut aliases, k)
+            continue
+        }
+        if !alias.is_object() { return settings_error("alias must be a mapping or null") }
+        for rule in ["include", "exclude"] {
+            if alias.get_view(rule) is .Some(patterns) {
+                if !patterns.is_null() && !patterns.is_array() { return settings_error("$rule must be a list") }
+                for i in 0..patterns.len() {
+                    if !at(patterns, i).is_str() { return settings_error("$rule items must be strings") }
+                }
+            }
+        }
+    }
+    put(mut cfg, "aliases", move aliases)
+    cfg
+}
+
+priv fn expand_user(path: str) -> str needs { Platform } {
+    if path == "~" { return env("HOME") }
+    if path.starts_with("~/") { return std.path.join(env("HOME"), path[2..path.len()].clone()) }
+    path.clone()
+}
+
+priv fn state_dir() -> str needs { Platform } {
+    let path = env("MESH_HOME")
+    if path.is_empty() { std.path.join(env("HOME"), ".model-mesh") } else { expand_user(path) }
+}
+
+fn config() -> std.json.Value needs { Platform } {
+    let state = state_dir()
+    if !Platform.read(std.path.join(state,"config.yaml"),false) {
+        return settings_error("cannot read config.yaml")
+    }
+    let size = Platform.size()
+    let text = take_text()
+    if size > 0 && text.is_empty() { return settings_error("invalid UTF-8 in config.yaml") }
+    load_settings(state, text)
+}
+
+priv fn file_key(text: str, variable: str) -> str {
+    let prefix = "$variable="
+    for raw in text.lines_views() {
+        let line = raw.trim_view()
+        if line.starts_with(prefix) {
+            return line[prefix.len()..line.len()].trim().trim_matches("\"").trim_matches("'").trim()
+        }
+    }
+    ""
+}
+
+priv fn checked_key(variable: str, move key: str) -> (str, str) {
+    for i in 0..key.len() {
+        if key.byte(i) < 32 || key.byte(i) > 126 {
+            return ("", "the key in $variable has a line break or a character that no key has")
+        }
+    }
+    (key, "")
+}
+
+fn resolve_key(cfg: std.json.Value) -> (str, str) needs { Platform } {
+    let variable = field(get(cfg, "provider"), "api_key_env")
+    let key = env(variable).trim()
+    if key.is_empty() {
+        let fallback = env("MODEL_MESH_KEY_FALLBACK_FILE")
+        let path = if fallback.is_empty() { std.path.join(state_dir(), ".env") } else { expand_user(fallback) }
+        key = file_key(read_file(path), variable)
+    }
+    checked_key(variable, move key)
+}
+
+fn api_key(cfg: std.json.Value) -> str needs { Platform } {
+    resolve_key(cfg).0
+}
+
+fn key_error(cfg: std.json.Value) -> str needs { Platform } {
+    resolve_key(cfg).1
+}
+
+test "nested YAML overrides preserve siblings and null disables one alias" {
+    let cfg = load_settings("", "router:\n  request_timeout_s_by_op_class:\n    retain: 23.5\naliases:\n  auto/chat: null\n  auto/retain:\n    exclude: [custom]\n")
+    let deadlines = get(get(cfg, "router"), "request_timeout_s_by_op_class")
+    assert num(deadlines, "retain") == 23.5
+    assert num(deadlines, "reflect") > 0.0
+    let aliases = get(cfg, "aliases")
+    assert aliases.get_view("auto/chat").is_none()
+    let retained = get(aliases, "auto/retain")
+    assert field(retained, "op_class") == "retain"
+    assert !matches_alias(retained, "custom")
+    assert matches_alias(retained, "reasoning")
+    assert !matches_alias(get(aliases, "auto/reflect"), "reasoning")
+}
+
+test "quoted listen ports keep the configured number and default host" {
+    let cfg = load_settings("", "listen:\n  port: \"18002\"\n")
+    let listen = get(cfg, "listen")
+    assert num(listen, "port") == 18002.0
+    assert field(listen, "host") == field(get(default_settings(""), "listen"), "host")
+    let wildcard = load_settings("", "listen:\n  host: \"\"\n")
+    assert get(get(wildcard, "listen"), "host").as_str() is .Some(host) && host.is_empty()
+}
+
+test "invalid listen settings identify the offending field" {
+    for value in ["false", "42", "null", "[]"] {
+        assert field(load_settings("", "listen:\n  host: $value\n"), "error").contains("listen.host")
+    }
+    for value in ["invalid", "'12x'", "-1", "65536", "null", "false", "[]"] {
+        assert field(load_settings("", "listen:\n  port: $value\n"), "error").contains("listen.port")
+    }
+}
+
+test "broken settings do not silently select defaults" {
+    assert !field(load_settings("", "router: ["), "error").is_empty()
+    assert !field(load_settings("", "aliases: false"), "error").is_empty()
+}
+
+test "file credentials use the first exact variable and keep embedded equals" {
+    assert file_key("ZZ=other\n Z=' abc=def ' \nZ=next", "Z") == "abc=def"
+    assert file_key("ZZ=other", "Z").is_empty()
+    assert checked_key("Z", move "").1.is_empty()
+    assert checked_key("Z", move "bad\nvalue").0.is_empty()
+    let error = checked_key("Z", move "bad\tvalue").1
+    assert !error.is_empty() && !error.contains("bad")
+}
