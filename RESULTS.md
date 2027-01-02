@@ -4,7 +4,7 @@
 
 ## Build and try the standalone server
 
-From the checkout root, use Blood 0.0.28, a C compiler, and the system SQLite and libcurl libraries and headers. The standalone executable does not use Python. These commands use a temporary settings directory and a spare port. Choose another unused port if needed.
+From the checkout root, use Blood 0.0.30, a C compiler, and the system SQLite and libcurl libraries and headers. The standalone executable does not use Python. These commands use a temporary settings directory and a spare port. Choose another unused port if needed.
 
 ```sh
 mkdir -p native/build

@@ -114,7 +114,7 @@ priv fn merge_settings(mut base: std.json.Value, overlay: std.json.Value) {
 
 priv fn load_settings(state: str, text: str) -> std.json.Value {
     if text.trim_view().is_empty() { return default_settings(state) }
-    let doc = yaml.parse(text) catch {
+    let doc = yaml.Doc.parse(text) catch {
         yaml.Error { line, col, msg, .. } => { return settings_error("$line:$col: $msg") }
     }
     let cfg = default_settings(state)
